@@ -22,23 +22,23 @@ Adapted for XPU:
   The source requires `d % min(d, 1024) == 0`, which the tensor-parallel
   shards of the dense MLP (6144 / 4 = 1536) violate; see
   https://github.com/vllm-project/vllm/pull/63986.
-- Both kernels process `BLOCK_M` rows per program and have a
-  tensor-descriptor path (`USE_TD`) next to the pointer path, with the tile
-  and warps autotuned (`platform.py`). The fixed launch (one row per program,
-  the source's configuration) is the first config of each list.
+- Both kernels have a tensor-descriptor path (`USE_TD`, per RFC
+  https://github.com/vllm-project/vllm/issues/42545) next to the pointer
+  path, taken where `use_tensor_descriptor()` holds (on for XPU) and the
+  operands can back a descriptor. Both paths compute the same values in the
+  same order. The launch configuration is the source's (one row per program);
+  wider row tiles measured slower on B60 and B70, so it is not tuned.
 """
-
-import functools
 
 import torch
 from torch import nn
 
 from vllm.triton_utils import tl, tldevice, triton
 
-from .platform import token_bucket, use_kernel_autotune, use_kernel_td
+from .platform import use_kernel_td
 
 
-@triton.jit(do_not_specialize=["n_rows", "m_bucket"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _rms_norm_kernel(
     x_ptr,
     res_ptr,
@@ -48,94 +48,57 @@ def _rms_norm_kernel(
     n_rows,
     x_stride,
     eps,
-    m_bucket,
     H: tl.constexpr,
     BLOCK_H: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
     USE_TD: tl.constexpr,
-    BLOCK_M: tl.constexpr,
 ):
-    """Rows `[pid * BLOCK_M, pid * BLOCK_M + BLOCK_M)`. `m_bucket` only keys
-    the autotuning."""
-    row0 = tl.program_id(0) * BLOCK_M
+    pid = tl.program_id(0)  # int32 descriptor coordinate
+    row = pid.to(tl.int64)  # pointer offsets
     cols = tl.arange(0, BLOCK_H)
-    c_mask = cols < H
-    w = tl.load(w_ptr + cols, mask=c_mask, other=0.0).to(tl.float32)[None, :]
+    mask = cols < H
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     if USE_TD:
-        # BLOCK_H == H (checked by the launcher): one descriptor tile per row
-        # block; rows past `n_rows` read 0 and are not stored.
+        # BLOCK_H == H (checked by the launcher): the row is one [1, H] tile,
+        # reduced along axis 1 (no reshape, which would convert the layout).
         x_desc = tl.make_tensor_descriptor(
-            x_ptr, shape=[n_rows, H], strides=[x_stride, 1], block_shape=[BLOCK_M, H]
+            x_ptr, shape=[n_rows, H], strides=[x_stride, 1], block_shape=[1, H]
         )
         out_desc = tl.make_tensor_descriptor(
-            out_ptr, shape=[n_rows, H], strides=[H, 1], block_shape=[BLOCK_M, H]
+            out_ptr, shape=[n_rows, H], strides=[H, 1], block_shape=[1, H]
         )
-        s = x_desc.load([row0, 0]).to(tl.float32)
+        s2 = x_desc.load([pid, 0]).to(tl.float32)
         if HAS_RESIDUAL:
             res_desc = tl.make_tensor_descriptor(
-                res_ptr, shape=[n_rows, H], strides=[H, 1], block_shape=[BLOCK_M, H]
+                res_ptr, shape=[n_rows, H], strides=[H, 1], block_shape=[1, H]
             )
             res_out_desc = tl.make_tensor_descriptor(
-                res_out_ptr,
-                shape=[n_rows, H],
-                strides=[H, 1],
-                block_shape=[BLOCK_M, H],
+                res_out_ptr, shape=[n_rows, H], strides=[H, 1], block_shape=[1, H]
             )
-            s += res_desc.load([row0, 0]).to(tl.float32)
-            res_out_desc.store([row0, 0], s.to(tl.bfloat16))
-        rs = tl.math.rsqrt(tl.sum(s * s, axis=1) / H + eps)[:, None]
-        out_desc.store([row0, 0], (s * rs * w).to(tl.bfloat16))
+            s2 += res_desc.load([pid, 0]).to(tl.float32)
+            res_out_desc.store([pid, 0], s2.to(tl.bfloat16))
+        rs2 = tl.math.rsqrt(tl.sum(s2 * s2, axis=1) / H + eps)[:, None]
+        out_desc.store([pid, 0], (s2 * rs2 * w[None, :]).to(tl.bfloat16))
     else:
-        rows = (row0 + tl.arange(0, BLOCK_M)).to(tl.int64)[:, None]
-        mask = (rows < n_rows) & c_mask[None, :]
-        offs = cols[None, :]
-        s = tl.load(x_ptr + rows * x_stride + offs, mask=mask, other=0.0).to(tl.float32)
+        s = tl.load(x_ptr + row * x_stride + cols, mask=mask, other=0.0).to(tl.float32)
         if HAS_RESIDUAL:
-            s += tl.load(res_ptr + rows * H + offs, mask=mask, other=0.0).to(tl.float32)
-            tl.store(res_out_ptr + rows * H + offs, s.to(tl.bfloat16), mask=mask)
-        rs = tl.math.rsqrt(tl.sum(s * s, axis=1) / H + eps)[:, None]
-        tl.store(out_ptr + rows * H + offs, (s * rs * w).to(tl.bfloat16), mask=mask)
+            s += tl.load(res_ptr + row * H + cols, mask=mask, other=0.0).to(tl.float32)
+            tl.store(res_out_ptr + row * H + cols, s.to(tl.bfloat16), mask=mask)
+        rs = tl.math.rsqrt(tl.sum(s * s, axis=0) / H + eps)
+        tl.store(out_ptr + row * H + cols, (s * rs * w).to(tl.bfloat16), mask=mask)
 
 
-# (BLOCK_M, num_warps); the first is the fixed launch.
-_NORM_TILES = ((1, 4), (1, 8), (2, 4), (4, 4), (4, 8), (8, 8), (16, 16))
-
-
-def _prune_norm_tiles(configs, named_args, **kwargs):
-    """Row tiles up to the (bucketed) token count."""
-    args = {**named_args, **kwargs}
-    return [c for c in configs if c.kwargs["BLOCK_M"] <= args["m_bucket"]] or configs[
-        :1
-    ]
-
-
-@functools.cache
-def _rms_norm_tuned():
-    return triton.autotune(
-        configs=[
-            triton.Config({"BLOCK_M": m}, num_warps=w, num_stages=2)
-            for m, w in _NORM_TILES
-        ],
-        key=["H", "HAS_RESIDUAL", "USE_TD", "m_bucket"],
-        prune_configs_by={"early_config_prune": _prune_norm_tiles},
-        # The fused residual add runs in place on both inputs.
-        restore_value=["x_ptr", "res_ptr"],
-    )(_rms_norm_kernel)
-
-
-def _launch_norm(
-    x, residual, weight, eps, out, tuned: bool | None = None, use_td: bool | None = None
-):
-    """`tuned` / `use_td` override the launch choice (tests only): the
-    autotuned or the fixed launch, the descriptor or the pointer path."""
+def _launch_norm(x, residual, weight, eps, out, use_td: bool | None = None):
+    """`use_td` overrides the path choice (tests only)."""
     m, h = x.shape
     assert x.dtype == torch.bfloat16 and x.stride(-1) == 1
     assert weight.shape == (h,)
     if m == 0:
         return
     block_h = triton.next_power_of_2(h)
-    tuned = use_kernel_autotune() if tuned is None else tuned
-    args = (
+    if use_td is None:
+        use_td = use_kernel_td(x, residual, out)
+    _rms_norm_kernel[(m,)](
         x,
         x if residual is None else residual,
         weight,
@@ -144,22 +107,12 @@ def _launch_norm(
         m,
         x.stride(0),
         eps,
-        token_bucket(m),
+        H=h,
+        BLOCK_H=block_h,
+        HAS_RESIDUAL=residual is not None,
+        USE_TD=use_td and block_h == h,
+        num_warps=4,
     )
-    meta = dict(H=h, BLOCK_H=block_h, HAS_RESIDUAL=residual is not None)
-    if use_td is None:
-        use_td = tuned and use_kernel_td(x, residual, out)
-    use_td = use_td and block_h == h
-    if tuned:
-
-        def grid(c):
-            return (triton.cdiv(m, c["BLOCK_M"]),)
-
-        _rms_norm_tuned()[grid](*args, **meta, USE_TD=use_td)
-    else:
-        _rms_norm_kernel[(m,)](
-            *args, **meta, USE_TD=use_td, BLOCK_M=1, num_warps=4, num_stages=2
-        )
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -179,114 +132,59 @@ def fused_add_rms_norm(
     return x, residual
 
 
-@triton.jit(do_not_specialize=["n_rows", "m_bucket"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _silu_and_mul_kernel(
     x_ptr,
     out_ptr,
     n_rows,
     x_stride,
-    m_bucket,
     D: tl.constexpr,
-    USE_TD: tl.constexpr,
-    BLOCK_M: tl.constexpr,
     BD: tl.constexpr,
+    USE_TD: tl.constexpr,
 ):
-    """`[BLOCK_M, BD]` tile at rows `pid0 * BLOCK_M`, columns `pid1 * BD`."""
-    row0 = tl.program_id(0) * BLOCK_M
+    pid = tl.program_id(0)  # int32 descriptor coordinate
+    row = pid.to(tl.int64)  # pointer offsets
     col0 = tl.program_id(1) * BD
     if USE_TD:
+        # Columns past D read 0 and are not stored.
         g_desc = tl.make_tensor_descriptor(
-            x_ptr, shape=[n_rows, D], strides=[x_stride, 1], block_shape=[BLOCK_M, BD]
+            x_ptr, shape=[n_rows, D], strides=[x_stride, 1], block_shape=[1, BD]
         )
         u_desc = tl.make_tensor_descriptor(
-            x_ptr + D,
-            shape=[n_rows, D],
-            strides=[x_stride, 1],
-            block_shape=[BLOCK_M, BD],
+            x_ptr + D, shape=[n_rows, D], strides=[x_stride, 1], block_shape=[1, BD]
         )
         out_desc = tl.make_tensor_descriptor(
-            out_ptr, shape=[n_rows, D], strides=[D, 1], block_shape=[BLOCK_M, BD]
+            out_ptr, shape=[n_rows, D], strides=[D, 1], block_shape=[1, BD]
         )
-        g = g_desc.load([row0, col0]).to(tl.float32)
-        u = u_desc.load([row0, col0]).to(tl.float32)
+        g = g_desc.load([pid, col0]).to(tl.float32)
+        u = u_desc.load([pid, col0]).to(tl.float32)
         silu = tl.math.div_rn(g, 1.0 + tldevice.exp(-g))
-        out_desc.store([row0, col0], (silu * u).to(tl.bfloat16))
+        out_desc.store([pid, col0], (silu * u).to(tl.bfloat16))
     else:
-        rows = (row0 + tl.arange(0, BLOCK_M)).to(tl.int64)[:, None]
-        cols = (col0 + tl.arange(0, BD))[None, :]
-        mask = (rows < n_rows) & (cols < D)
-        x_row = x_ptr + rows * x_stride
-        g = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(x_row + D + cols, mask=mask, other=0.0).to(tl.float32)
+        offs = col0 + tl.arange(0, BD)
+        mask = offs < D
+        x_row = x_ptr + row * x_stride
+        g = tl.load(x_row + offs, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(x_row + D + offs, mask=mask, other=0.0).to(tl.float32)
         silu = tl.math.div_rn(g, 1.0 + tldevice.exp(-g))
-        tl.store(out_ptr + rows * D + cols, (silu * u).to(tl.bfloat16), mask=mask)
+        tl.store(out_ptr + row * D + offs, (silu * u).to(tl.bfloat16), mask=mask)
 
 
-# (BLOCK_M, BD, num_warps), widest column tile first: after pruning tiles
-# wider than the row, the first is the fixed launch's `min(next_pow2(D), 1024)`.
-_SILU_TILES = (
-    (1, 1024, 4),
-    (1, 512, 4),
-    (1, 256, 4),
-    (1, 128, 4),
-    (4, 1024, 8),
-    (4, 512, 4),
-    (8, 512, 8),
-    (8, 256, 4),
-    (16, 256, 8),
-    (16, 128, 4),
-)
-
-
-def _prune_silu_tiles(configs, named_args, **kwargs):
-    """Column tiles up to the row width, row tiles up to the token bucket."""
-    args = {**named_args, **kwargs}
-    width = triton.next_power_of_2(args["D"])
-    return [
-        c
-        for c in configs
-        if c.kwargs["BD"] <= width and c.kwargs["BLOCK_M"] <= args["m_bucket"]
-    ] or [c for c in configs if c.kwargs["BLOCK_M"] == 1][-1:]
-
-
-@functools.cache
-def _silu_and_mul_tuned():
-    return triton.autotune(
-        configs=[
-            triton.Config({"BLOCK_M": m, "BD": bd}, num_warps=w, num_stages=2)
-            for m, bd, w in _SILU_TILES
-        ],
-        key=["D", "USE_TD", "m_bucket"],
-        prune_configs_by={"early_config_prune": _prune_silu_tiles},
-    )(_silu_and_mul_kernel)
-
-
-def silu_and_mul(
-    x: torch.Tensor, tuned: bool | None = None, use_td: bool | None = None
-) -> torch.Tensor:
-    """`silu(x[:, :D]) * x[:, D:]` for `x` [M, 2D]. `tuned` / `use_td`
-    override the launch choice (tests only)."""
+def silu_and_mul(x: torch.Tensor, use_td: bool | None = None) -> torch.Tensor:
+    """`silu(x[:, :D]) * x[:, D:]` for `x` [M, 2D]. `use_td` overrides the
+    path choice (tests only)."""
     m, d2 = x.shape
     d = d2 // 2
     assert x.dtype == torch.bfloat16 and x.stride(-1) == 1 and d2 == 2 * d
     out = torch.empty(m, d, dtype=x.dtype, device=x.device)
     if m == 0:
         return out
-    tuned = use_kernel_autotune() if tuned is None else tuned
-    args = (x, out, m, x.stride(0), token_bucket(m))
     if use_td is None:
-        use_td = tuned and use_kernel_td(x[:, :d], x[:, d:], out)
-    if tuned:
-
-        def grid(c):
-            return (triton.cdiv(m, c["BLOCK_M"]), triton.cdiv(d, c["BD"]))
-
-        _silu_and_mul_tuned()[grid](*args, D=d, USE_TD=use_td)
-    else:
-        bd = min(triton.next_power_of_2(d), 1024)
-        _silu_and_mul_kernel[(m, triton.cdiv(d, bd))](
-            *args, D=d, USE_TD=use_td, BLOCK_M=1, BD=bd, num_warps=4, num_stages=2
-        )
+        use_td = use_kernel_td(x[:, :d], x[:, d:], out)
+    bd = min(triton.next_power_of_2(d), 1024)
+    _silu_and_mul_kernel[(m, triton.cdiv(d, bd))](
+        x, out, m, x.stride(0), D=d, BD=bd, USE_TD=use_td, num_warps=4
+    )
     return out
 
 

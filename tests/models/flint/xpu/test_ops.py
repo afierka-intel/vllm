@@ -109,8 +109,8 @@ def _kv_cache(num_blocks, num_kv_heads, block_size):
 def test_qk_norm_rope_cache(tokens, tp, rope, use_td):
     """q: per-head norm (+ RoPE); k: the same, also written back into `qkv`;
     v unchanged. k / v land in the cache at their slots; slots of padding
-    tokens (-1) and unused cache rows are untouched. Tuned launch, default
-    path (descriptors on XPU) and forced pointer path."""
+    tokens (-1) and unused cache rows are untouched. Default path
+    (descriptors on XPU) and forced pointer path."""
     torch.manual_seed(3)
     hq = NUM_HEADS // tp
     hkv = max(1, NUM_KV_HEADS // tp)
@@ -179,9 +179,8 @@ def test_qk_norm_rope_without_cache():
     assert_bf16_ulp(q.view(5, NUM_HEADS, HEAD_DIM), ref_rms_norm(q_in, w))
 
 
-# Tensor-descriptor path (`USE_TD`) vs pointer path. At one tile both compute
-# the same values in the same order, so the outputs are bit-identical; the
-# tuned launches (either path, any tile) match the references above.
+# Tensor-descriptor path (`USE_TD`, the XPU default) vs pointer path: both
+# compute the same values in the same order, so the outputs are bit-identical.
 
 
 def _norm_inputs(tokens, residual):
@@ -203,7 +202,7 @@ def test_rms_norm_td_matches_pointer(tokens, residual):
     for use_td in (False, True):
         x, res, w = _norm_inputs(tokens, residual)
         out = x if residual else torch.empty_like(x)
-        _launch_norm(x, res, w, EPS, out, tuned=False, use_td=use_td)
+        _launch_norm(x, res, w, EPS, out, use_td=use_td)
         outs.append((out, res))
     torch.testing.assert_close(outs[1][0], outs[0][0], atol=0, rtol=0)
     if residual:
@@ -213,8 +212,8 @@ def test_rms_norm_td_matches_pointer(tokens, residual):
 @pytest.mark.parametrize("tokens", TOKENS)
 @pytest.mark.parametrize("residual", [False, True])
 @pytest.mark.parametrize("use_td", [False, True])
-def test_rms_norm_tuned(tokens, residual, use_td):
-    """Either path through the autotuner (in place for the residual add)."""
+def test_rms_norm_paths_match_reference(tokens, residual, use_td):
+    """Each path against the reference (in place for the residual add)."""
     from vllm.models.flint.xpu.ops.norm import _launch_norm
 
     x, res, w = _norm_inputs(tokens, residual)
@@ -223,7 +222,7 @@ def test_rms_norm_tuned(tokens, residual, use_td):
     else:
         ref_out = ref_rms_norm(x, w)
     out = x if residual else torch.empty_like(x)
-    _launch_norm(x, res, w, EPS, out, tuned=True, use_td=use_td)
+    _launch_norm(x, res, w, EPS, out, use_td=use_td)
     assert_bf16_ulp(out, ref_out)
     if residual:
         torch.testing.assert_close(res, ref_res, atol=0, rtol=0)
@@ -231,25 +230,20 @@ def test_rms_norm_tuned(tokens, residual, use_td):
 
 @pytest.mark.parametrize("tokens", TOKENS)
 @pytest.mark.parametrize("width", [6144, 1536, 768, 128])
-@pytest.mark.parametrize("tuned", [False, True])
-def test_silu_and_mul_td_matches_pointer(tokens, width, tuned):
-    """Fixed launch: bit-identical paths; tuned: each path vs the reference."""
+def test_silu_and_mul_td_matches_pointer(tokens, width):
+    """Bit-identical paths, including the masked tail of 1536 / 768."""
     torch.manual_seed(6)
     x = (2.0 * torch.randn(tokens, 2 * width, device=DEVICE)).bfloat16()
-    pointer = silu_and_mul(x, tuned=tuned, use_td=False)
-    td = silu_and_mul(x, tuned=tuned, use_td=True)
-    if tuned:
-        assert_bf16_ulp(td, ref_silu_and_mul(x))
-        assert_bf16_ulp(pointer, ref_silu_and_mul(x))
-    else:
-        torch.testing.assert_close(td, pointer, atol=0, rtol=0)
+    pointer = silu_and_mul(x, use_td=False)
+    td = silu_and_mul(x, use_td=True)
+    torch.testing.assert_close(td, pointer, atol=0, rtol=0)
+    assert_bf16_ulp(pointer, ref_silu_and_mul(x))
 
 
 @pytest.mark.parametrize("tokens", TOKENS)
 @pytest.mark.parametrize("rope", [True, False])
 def test_qk_norm_rope_cache_td_matches_pointer(tokens, rope):
-    """q, the in-place k in `qkv` and the cache: bit-identical paths at the
-    fixed tile."""
+    """q, the in-place k in `qkv` and the cache: bit-identical paths."""
     hq, hkv, block_size = NUM_HEADS, NUM_KV_HEADS, 64
     width = (hq + 2 * hkv) * HEAD_DIM
     num_blocks = (tokens + block_size - 1) // block_size + 2
@@ -265,7 +259,7 @@ def test_qk_norm_rope_cache_td_matches_pointer(tokens, rope):
         cache, k_cache, v_cache = _kv_cache(num_blocks, hkv, block_size)
         q = qk_norm_rope_cache(
             qkv, positions, w[0], w[1], EPS, cos_sin, k_cache, v_cache, slots,
-            hq, hkv, HEAD_DIM, tuned=False, use_td=use_td,
+            hq, hkv, HEAD_DIM, use_td=use_td,
         )  # fmt: skip
         results.append((q, qkv, cache))
     for a, b in zip(results[1], results[0]):
