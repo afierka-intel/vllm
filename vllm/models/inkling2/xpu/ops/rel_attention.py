@@ -17,13 +17,14 @@ head, and one KV split: split `s` of `S` takes key blocks `s, s + S, ...`
 of the rows' visible range, so a split count that depends only on the batch
 holds for every replay of a graph.
 
-With `use_kernel_td()`, the K and V tiles load through per-page tensor
-descriptors (2D block loads); a key tile then never spans two pages
-(`PAGE % BLOCK_N == 0`, asserted in the kernel). Q, the sheared relative
-logits and the outputs stay pointer accesses: their rows are tokens x GQA
-group, and the group (3 or 6 for Inkling 2) is not a power of two. With
-`use_kernel_autotune()` the key tile and warps are autotuned, with the fixed
-launch config first.
+With `use_kernel_td()`, the K and V tiles of the decode/verify launches
+load through per-page tensor descriptors (2D block loads); a key tile then
+never spans two pages (`PAGE % BLOCK_N == 0`, asserted in the kernel).
+Prefill launches take them only when asked for (see `use_kv_descriptors`).
+Q, the sheared relative logits and the outputs stay pointer accesses: their
+rows are tokens x GQA group, and the group (3 or 6 for Inkling 2) is not a
+power of two. With `use_kernel_autotune()` the key tile and warps are
+autotuned, with the fixed launch config first.
 """
 
 import torch
@@ -283,21 +284,39 @@ def _rel_attention_kernel(
         tl.store(Out + part[:, None] * D + offs_d[None, :], o, mask=row_valid[:, None])
 
 
+# Query rows (tokens x GQA group) up to which a launch is a decode/verify
+# launch; prefill launches have more.
+_DECODE_ROWS = 64
+# Prefill query tile and (BLOCK_N, num_warps), the fixed config first. On an
+# Intel Arc Pro B70 at Inkling-2-Mini prefill shapes (0.5k-4k tokens, full
+# and window layers), BLOCK_M 128 spills 400-2000 registers (256-GRF mode)
+# and BLOCK_M 32, BLOCK_N 64, 8 warps none; it runs the launch 6-10x faster,
+# within 11 % of the best of 16-128 rows x 32-128 keys x 4/8 warps.
+_PREFILL_BLOCK_M = 32
+_PREFILL_TILES = ((64, 8), (32, 8))
+
+
+def _is_prefill(max_query_len: int, group: int) -> bool:
+    return max_query_len * group > _DECODE_ROWS
+
+
 def _block_m(max_query_len: int, group: int) -> int:
     rows = max_query_len * group
-    return 16 if rows <= 16 else 32 if rows <= 32 else 64 if rows <= 64 else 128
+    if rows > _DECODE_ROWS:
+        return _PREFILL_BLOCK_M
+    return 16 if rows <= 16 else 32 if rows <= 32 else 64
 
 
-def _fixed_config(block_m: int) -> dict[str, int]:
+def _fixed_config(block_m: int, prefill: bool = False) -> dict[str, int]:
     """The launch config without autotuning (`VLLM_BATCH_INVARIANT`)."""
-    return dict(
-        BLOCK_N=64 if block_m >= 128 else 128 if block_m <= 32 else 64,
-        num_warps=8 if block_m >= 128 else 4,
-        num_stages=2,
-    )
+    if prefill:
+        block_n, num_warps = _PREFILL_TILES[0]
+        return dict(BLOCK_N=block_n, num_warps=num_warps, num_stages=2)
+    return dict(BLOCK_N=128 if block_m <= 32 else 64, num_warps=4, num_stages=2)
 
 
-# (BLOCK_N, num_warps) autotuned, the fixed configs among them.
+# (BLOCK_N, num_warps) autotuned at decode/verify, the fixed configs among
+# them.
 _TUNED_TILES = ((128, 4), (64, 4), (64, 8), (128, 8))
 
 
@@ -309,8 +328,10 @@ def _prune_tiles(configs, named_args, **kwargs):
     return [c for c in configs if args["PAGE"] % c.kwargs["BLOCK_N"] == 0]
 
 
-def _tuned_tiles(block_m: int) -> tuple[tuple[int, int], ...]:
-    """`_TUNED_TILES` with the fixed config of `block_m` first."""
+def _tuned_tiles(block_m: int, prefill: bool = False) -> tuple[tuple[int, int], ...]:
+    """The tiles of `block_m`'s launches with their fixed config first."""
+    if prefill:
+        return _PREFILL_TILES
     fixed = _fixed_config(block_m)
     first = (fixed["BLOCK_N"], fixed["num_warps"])
     return (first, *(tile for tile in _TUNED_TILES if tile != first))
@@ -329,17 +350,17 @@ def _tuned_kernel(tiles: tuple[tuple[int, int], ...]):
     )(_rel_attention_kernel)
 
 
-# One autotuner per fixed config (decode BLOCK_M <= 32, 33-127, prefill 128),
-# each listing that fixed config first.
+# One autotuner per fixed config (decode BLOCK_M <= 32, 33-64 rows,
+# prefill), each listing that fixed config first.
 _rel_attention_kernel_tuned = {
     tiles[0]: _tuned_kernel(tiles)
-    for tiles in (_tuned_tiles(16), _tuned_tiles(64), _tuned_tiles(128))
+    for tiles in (_tuned_tiles(16), _tuned_tiles(64), _tuned_tiles(0, prefill=True))
 }
 
 
-def _rel_attention_tuner(block_m: int):
+def _rel_attention_tuner(block_m: int, prefill: bool = False):
     """The autotuner of `block_m`'s launches (its fixed config first)."""
-    return _rel_attention_kernel_tuned[_tuned_tiles(block_m)[0]]
+    return _rel_attention_kernel_tuned[_tuned_tiles(block_m, prefill)[0]]
 
 
 def use_kv_descriptors(
@@ -347,14 +368,27 @@ def use_kv_descriptors(
     value_cache: torch.Tensor,
     block_m: int,
     use_td: bool | None = None,
+    prefill: bool = False,
 ) -> bool:
     """Whether `rel_attention` loads K/V tiles through per-page descriptors:
     on the autotuned path (`use_kernel_td(use_td)`), with pages that hold
     whole key tiles of the smallest tuned tile (tiles that do not divide the
-    page are pruned)."""
+    page are pruned). Prefill launches (`prefill`) take them only when asked
+    for (`use_td=True`, or `VLLM_TRITON_USE_TD=1` when `use_td` is None)."""
+    if prefill and use_td is None:
+        # FIXME(triton-xpu): the prefill tile (BLOCK_M 32, BLOCK_N 64, 8
+        # warps) spills 258 registers with descriptor K/V loads and none
+        # with pointer loads, and runs 2.9-4.4x slower on an Arc Pro B70
+        # (the best descriptor tile, BLOCK_M 16, is 10 % faster on full
+        # layers to 27 % slower on window layers). Default prefill back to
+        # `use_kernel_td(use_td)` once fixed.
+        from vllm import envs
+
+        use_td = envs.VLLM_TRITON_USE_TD is True
     if not use_kernel_td(use_td):
         return False
-    min_block_n = min(n for n, _ in _TUNED_TILES)
+    tiles = _tuned_tiles(block_m, prefill)
+    min_block_n = min(n for n, _ in tiles)
     return key_cache.shape[1] % min_block_n == 0 and tensor_descriptor_compatible(
         key_cache, value_cache
     )
@@ -388,7 +422,7 @@ def rel_attention(
     `(T, H, D)` and natural-log `lse` `(H, T)`; `MODE_GATED` the bf16
     `(T, H * D)` `out`, gated by `gate` and `sinks` (a single split);
     `MODE_PARTIAL` the fp32 `out` `(S, T, H, D)` and log2 `lse`
-    `(S, T, H)` partials. `use_td` overrides `use_tensor_descriptor()`
+    `(S, T, H)` partials. `use_td` overrides `VLLM_TRITON_USE_TD`
     (see `use_kv_descriptors`). The KV cache must be bfloat16.
     """
     check_kv_cache_dtype(key_cache, value_cache)
@@ -409,6 +443,7 @@ def rel_attention(
     sinks = q if sinks is None else sinks
     if lse is None:
         lse = out
+    prefill = _is_prefill(max_query_len, group)
     block_m = _block_m(max_query_len, group)
     tokens_per_tile = block_m // group
     num_reqs = cache_seqlens.shape[0]
@@ -426,12 +461,12 @@ def rel_attention(
         assert out.is_contiguous() and lse.is_contiguous()
         out_strides = (0, 0, 0, 0)
     tuned = use_kernel_autotune()
-    config = {} if tuned else _fixed_config(block_m)
-    use_td = use_kv_descriptors(key_cache, value_cache, block_m, use_td)
+    config = {} if tuned else _fixed_config(block_m, prefill)
+    use_td = use_kv_descriptors(key_cache, value_cache, block_m, use_td, prefill)
     if use_td:
         # On every launch: Triton's allocator is a per-thread ContextVar.
         set_triton_allocator(q.device)
-    kernel = _rel_attention_tuner(block_m) if tuned else _rel_attention_kernel
+    kernel = _rel_attention_tuner(block_m, prefill) if tuned else _rel_attention_kernel
     kernel[grid](
         q,
         key_cache,
