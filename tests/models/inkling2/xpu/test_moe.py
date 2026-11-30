@@ -40,6 +40,7 @@ from vllm.models.inkling2.xpu.ops.activation import _div_rn
 from vllm.models.inkling2.xpu.ops.linear import linear_k_groups
 from vllm.models.inkling2.xpu.ops.moe import combine, select_experts, swiglu
 from vllm.models.inkling2.xpu.ops.nvfp4_moe import (
+    NVFP4_TD_MAX_ROWS_PER_EXPERT,
     _block_scales_to_f32,
     nvfp4_moe_w4a16,
     split_dots_bound,
@@ -374,18 +375,22 @@ def test_nvfp4_descriptor_path_matches_pointer_path_bitwise(
     assert torch.equal(outs[0].nan_to_num(), outs[1].nan_to_num())
 
 
-def test_nvfp4_descriptor_path_is_opt_in(kernel_env):
-    """The NVFP4 kernel takes its tensor-descriptor path only when asked
-    for, while the other kernels follow `VLLM_TRITON_USE_TD` (unset: on)."""
+def test_nvfp4_descriptor_path_follows_batch_size(kernel_env):
+    """With `VLLM_TRITON_USE_TD` unset, the NVFP4 kernel takes its
+    tensor-descriptor path up to `NVFP4_TD_MAX_ROWS_PER_EXPERT` rows per
+    expert; `1` / `0` (or `use_td`) force it on / off for every batch."""
     weight = torch.zeros(2, 256, 128, dtype=torch.uint8, device=DEVICE)
+    bound = NVFP4_TD_MAX_ROWS_PER_EXPERT
     kernel_env(VLLM_TRITON_USE_TD="", VLLM_BATCH_INVARIANT="0")
+    assert use_nvfp4_moe_td(weight, rows_per_expert=bound)
+    assert not use_nvfp4_moe_td(weight, rows_per_expert=bound + 1)
     assert not use_nvfp4_moe_td(weight)
-    assert use_nvfp4_moe_td(weight, True)
+    assert use_nvfp4_moe_td(weight, True, rows_per_expert=bound + 1)
+    assert not use_nvfp4_moe_td(weight, False, rows_per_expert=1)
     kernel_env(VLLM_TRITON_USE_TD="1")
-    assert use_nvfp4_moe_td(weight)
-    assert not use_nvfp4_moe_td(weight, False)
+    assert use_nvfp4_moe_td(weight, rows_per_expert=bound + 1)
     kernel_env(VLLM_TRITON_USE_TD="0")
-    assert not use_nvfp4_moe_td(weight)
+    assert not use_nvfp4_moe_td(weight, rows_per_expert=1)
 
 
 @pytest.mark.parametrize("split", [True, False])

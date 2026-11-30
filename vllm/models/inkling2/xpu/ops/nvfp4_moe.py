@@ -5,9 +5,9 @@
 (upstream `b7186d137a`).
 
 Adapted: W4A16 only (bf16 activations, no activation QDQ), plus a
-split-dots path for small batches, an opt-in tensor-descriptor load of the
-packed weight tile (`USE_TD`, RFC vllm-project/vllm#42545; off by default,
-see `use_nvfp4_moe_td`), the config's launch
+split-dots path for small batches, a tensor-descriptor load of the packed
+weight tile for small batches (`USE_TD`, RFC vllm-project/vllm#42545; see
+`use_nvfp4_moe_td`), the config's launch
 options, and tiles autotuned per path with the fixed config first. The
 shared kernel is unchanged.
 
@@ -73,7 +73,8 @@ BATCH_INVARIANT_CONFIG: Mapping[str, int] = {
 _LAUNCH_OPTION_KEYS = ("num_warps", "num_stages", "grf_mode")
 
 
-def _rows_per_expert(num_tokens: int, top_k: int, num_experts: int) -> int:
+def mean_rows_per_expert(num_tokens: int, top_k: int, num_experts: int) -> int:
+    """Rows (token x slot) per expert of a batch, rounded up."""
     return triton.cdiv(num_tokens * top_k, max(num_experts, 1))
 
 
@@ -95,7 +96,7 @@ def use_split_dots(
     `VLLM_BATCH_INVARIANT`."""
     if envs.VLLM_BATCH_INVARIANT:
         return False
-    return _rows_per_expert(num_tokens, top_k, num_experts) < split_dots_bound(
+    return mean_rows_per_expert(num_tokens, top_k, num_experts) < split_dots_bound(
         hidden, td
     )
 
@@ -105,7 +106,7 @@ def split_dots_config(num_tokens: int, top_k: int, num_experts: int) -> dict:
     expert's rows (16 to 64) and 128 x 128 weight tiles over 8 warps, the
     best single tile of a sweep at Inkling 2 expert shapes on an Intel Arc
     Pro B70 for 1-64 tokens."""
-    rows_per_expert = _rows_per_expert(num_tokens, top_k, num_experts)
+    rows_per_expert = mean_rows_per_expert(num_tokens, top_k, num_experts)
     return {
         "BLOCK_SIZE_M": min(64, max(16, triton.next_power_of_2(rows_per_expert))),
         "BLOCK_SIZE_N": 128,
@@ -144,23 +145,44 @@ def default_config(num_tokens: int, num_local_experts: int) -> dict:
     }
 
 
-def use_nvfp4_moe_td(weight: torch.Tensor, use_td: bool | None = None) -> bool:
+# With `VLLM_TRITON_USE_TD` unset, batches of up to this many rows per expert
+# load the packed weights through a tensor descriptor (`use_nvfp4_moe_td`).
+# Kernel timings, one Intel Arc Pro B70, Inkling-2-Mini experts, uniform
+# top-8 routing, descriptor / pointer time, each with its path and
+# triton.autotune pick: 0.67-0.96 at 1-16 rows per expert (split-dots path;
+# 0.60-0.87 at the same tile), 1.29-1.32 at 24, 1.17-1.18 at 32 and 4.1-4.2
+# at 64-256 (default path; 1.5-2.6 at the same tile at every size).
+NVFP4_TD_MAX_ROWS_PER_EXPERT = 16
+
+
+def use_nvfp4_moe_td(
+    weight: torch.Tensor,
+    use_td: bool | None = None,
+    rows_per_expert: int | None = None,
+) -> bool:
     """Whether `nvfp4_moe_w4a16` loads the packed tiles of `weight` through
-    a tensor descriptor: only when asked for (`use_td=True`, or
-    `VLLM_TRITON_USE_TD=1` when `use_td` is None), on the autotuned launches
-    (`use_kernel_td`), for a per-expert `[N, K // 2]` descriptor of 16-byte
-    aligned rows. Unlike the other kernels of this package, unset means off.
+    a tensor descriptor, on the autotuned launches (`use_kernel_td`), for a
+    per-expert `[N, K // 2]` descriptor of 16-byte aligned rows. `use_td`
+    (or `VLLM_TRITON_USE_TD=1` / `0` when `use_td` is None) forces it on or
+    off for every batch; unset, a batch takes it at up to
+    `NVFP4_TD_MAX_ROWS_PER_EXPERT` mean rows per expert (`rows_per_expert`,
+    None: never). The decision depends only on the batch size, so it holds
+    for every replay of a graph.
     """
-    # FIXME(triton-xpu): the tensor-descriptor path is off by default here.
-    # The descriptor load of the [BLOCK_N, BLOCK_K // 2] uint8 weight tile
-    # lowers to one-row 2D block reads (1 byte per lane), which makes this
-    # kernel 2.4x slower than the pointer loads and Inkling-2-Mini ~30 %
-    # slower end to end on an Arc Pro B70. Default it back to
-    # `use_kernel_td(use_td)` once the Triton XPU backend issue is fixed.
     if use_td is None:
         from vllm import envs
 
-        use_td = envs.VLLM_TRITON_USE_TD is True
+        use_td = envs.VLLM_TRITON_USE_TD
+    if use_td is None:
+        # FIXME(triton-xpu): larger batches take the pointer loads. Their
+        # default path loads the [BLOCK_N, BLOCK_K // 2] uint8 weight tile
+        # through one-row 2D block reads (1 byte per lane), 1.5-2.6x slower
+        # than the pointer loads at the same tile on an Arc Pro B70. Drop the
+        # bound once the Triton XPU backend issue is fixed.
+        use_td = (
+            rows_per_expert is not None
+            and rows_per_expert <= NVFP4_TD_MAX_ROWS_PER_EXPERT
+        )
     return use_kernel_td(use_td) and tensor_descriptor_compatible(weight)
 
 
