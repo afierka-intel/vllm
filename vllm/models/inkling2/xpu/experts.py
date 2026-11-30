@@ -35,7 +35,12 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
 from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
 
 from .ops.moe import swiglu
-from .ops.nvfp4_moe import nvfp4_moe_config, nvfp4_moe_w4a16, use_nvfp4_moe_td
+from .ops.nvfp4_moe import (
+    mean_rows_per_expert,
+    nvfp4_moe_config,
+    nvfp4_moe_w4a16,
+    use_nvfp4_moe_td,
+)
 
 if TYPE_CHECKING:
     from .moe import FlatExperts, QuantFormat
@@ -260,7 +265,7 @@ class XpuNvfp4Experts:
             self.weights[name] = (weight, scale, global_scale)
         self.num_experts = weights["w13"][0].shape[0]
 
-    def _gemm(self, name, a, top_k, alignment, config, split_dots):
+    def _gemm(self, name, a, top_k, alignment, config, split_dots, td):
         """bf16 `[rows, N]`: row `r` of the aligned rows is
         `a[r // top_k] @ W[e].T` for its expert `e`; the rows the alignment
         does not list are left unset."""
@@ -281,6 +286,7 @@ class XpuNvfp4Experts:
             top_k,
             config,
             split_dots=split_dots,
+            use_td=td,
         )
         return out.view(-1, weight.shape[1])
 
@@ -300,23 +306,22 @@ class XpuNvfp4Experts:
         w13, w2 = self.weights["w13"][0], self.weights["w2"][0]
         if tokens == 0:
             return x.new_empty((0, w2.shape[1]))
-        # The split-dots bound is in rows per expert over all experts (the
-        # routing's), as it was measured, for the kernel's weight loads.
+        # The split-dots and descriptor bounds are in rows per expert over
+        # all experts (the routing's), as they were measured; the split-dots
+        # bound depends on the weight loads.
+        td = use_nvfp4_moe_td(
+            w13, rows_per_expert=mean_rows_per_expert(tokens, topk, num_global_experts)
+        )
         config, split_dots = nvfp4_moe_config(
-            tokens,
-            topk,
-            num_global_experts,
-            self.num_experts,
-            x.shape[-1],
-            use_nvfp4_moe_td(w13),
+            tokens, topk, num_global_experts, self.num_experts, x.shape[-1], td
         )
         alignment = moe_align_block_size(
             ids, config["BLOCK_SIZE_M"], self.num_experts, ignore_invalid_experts=True
         )[:3]
-        gate_up = self._gemm("w13", x, topk, alignment, config, split_dots)
+        gate_up = self._gemm("w13", x, topk, alignment, config, split_dots, td)
         activated = swiglu(gate_up, weights, src2dst, gate_cap, up_cap)
         del gate_up
-        return self._gemm("w2", activated, 1, alignment, config, split_dots)
+        return self._gemm("w2", activated, 1, alignment, config, split_dots, td)
 
 
 def xpu_flat_experts(
