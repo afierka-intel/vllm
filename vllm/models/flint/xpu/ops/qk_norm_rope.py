@@ -9,23 +9,33 @@ Numerics follow the source: RMSNorm computes
 `x * cos - y * sin` in fp32 from the fp32 cos/sin cache and rounds to bf16,
 and K/V are stored unchanged in the bf16 cache.
 
-Adapted for XPU: the PDL hook (`tl.extra.cuda.gdc_launch_dependents`, used
-by the source only ahead of its CUDA decode-attention kernel) is dropped. The
-cache layout is the one the XPU FLASH_ATTN backend allocates and writes in
-`FlashAttentionImpl.do_kv_cache_update`: `[num_blocks, block_size, Hkv, D]`
-views of the `(B, H, N, 2D)` cache.
+Adapted for XPU:
+
+- The PDL hook (`tl.extra.cuda.gdc_launch_dependents`, used by the source
+  only ahead of its CUDA decode-attention kernel) is dropped.
+- The cache layout is the one the XPU FLASH_ATTN backend allocates and writes
+  in `FlashAttentionImpl.do_kv_cache_update`: `[num_blocks, block_size, Hkv,
+  D]` views of the `(B, H, N, 2D)` cache.
+- A tensor-descriptor path (`USE_TD`) loads the head tiles from `qkv` and
+  stores q and the normalized k through descriptors; the cache scatter and
+  the cos/sin gather stay pointer accesses (rows indexed per token). The token
+  tile and warps are autotuned (`platform.py`); the fixed launch (16 tokens, 4
+  warps, the source's configuration) is the first config.
 """
+
+import functools
 
 import torch
 
 from vllm.triton_utils import tl, triton
 
+from .platform import token_bucket, use_kernel_autotune, use_kernel_td
+
 _BLOCK_T = 16
 
 
-# A fixed token tile and no integer specialization: one compiled variant per
-# RoPE flag, both of which warmup reaches.
-@triton.jit(do_not_specialize=["num_tokens", "num_slots"])
+# No integer specialization: one compiled variant per (RoPE, path, tile).
+@triton.jit(do_not_specialize=["num_tokens", "num_slots", "t_bucket"])
 def _qk_norm_rope_cache_kernel(
     qkv_ptr,
     qkv_stride,
@@ -45,21 +55,38 @@ def _qk_norm_rope_cache_kernel(
     stride_head,
     block_size,
     eps,
+    t_bucket,
     NUM_Q_HEADS: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     APPLY_ROPE: tl.constexpr,
+    USE_TD: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
+    """Tokens `[pid0 * BLOCK_T, pid0 * BLOCK_T + BLOCK_T)` of head `pid1`
+    (q heads, then k, then v). `t_bucket` only keys the autotuning."""
     head = tl.program_id(1)
     half: tl.constexpr = HEAD_DIM // 2
-    tokens = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+    WIDTH: tl.constexpr = (NUM_Q_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM
+    t0 = tl.program_id(0) * BLOCK_T
+    tokens = t0 + tl.arange(0, BLOCK_T)
     offs = tl.arange(0, half)[None, :]
     t_mask = (tokens < num_tokens)[:, None]
     tok64 = tokens.to(tl.int64)[:, None]
     row = qkv_ptr + tok64 * qkv_stride + head * HEAD_DIM
-    x1 = tl.load(row + offs, mask=t_mask, other=0.0).to(tl.float32)
-    x2 = tl.load(row + half + offs, mask=t_mask, other=0.0).to(tl.float32)
+    col = head * HEAD_DIM
+    if USE_TD:
+        qkv_desc = tl.make_tensor_descriptor(
+            qkv_ptr,
+            shape=[num_tokens, WIDTH],
+            strides=[qkv_stride, 1],
+            block_shape=[BLOCK_T, half],
+        )
+        x1 = qkv_desc.load([t0, col]).to(tl.float32)
+        x2 = qkv_desc.load([t0, col + half]).to(tl.float32)
+    else:
+        x1 = tl.load(row + offs, mask=t_mask, other=0.0).to(tl.float32)
+        x2 = tl.load(row + half + offs, mask=t_mask, other=0.0).to(tl.float32)
 
     is_q = head < NUM_Q_HEADS
     is_v = head >= NUM_Q_HEADS + NUM_KV_HEADS
@@ -83,12 +110,27 @@ def _qk_norm_rope_cache_kernel(
     o1 = tl.where(is_v, x1, n1).to(tl.bfloat16)
     o2 = tl.where(is_v, x2, n2).to(tl.bfloat16)
 
-    out = q_out_ptr + (tok64 * NUM_Q_HEADS + head) * HEAD_DIM
-    tl.store(out + offs, o1, mask=t_mask & is_q)
-    tl.store(out + half + offs, o2, mask=t_mask & is_q)
-    # Keep the normalized key in qkv as well; attention may read it.
-    tl.store(row + offs, o1, mask=t_mask & is_k)
-    tl.store(row + half + offs, o2, mask=t_mask & is_k)
+    if USE_TD:
+        if is_q:
+            q_desc = tl.make_tensor_descriptor(
+                q_out_ptr,
+                shape=[num_tokens, NUM_Q_HEADS * HEAD_DIM],
+                strides=[NUM_Q_HEADS * HEAD_DIM, 1],
+                block_shape=[BLOCK_T, half],
+            )
+            q_desc.store([t0, col], o1)
+            q_desc.store([t0, col + half], o2)
+        if is_k:
+            # Keep the normalized key in qkv as well; attention may read it.
+            qkv_desc.store([t0, col], o1)
+            qkv_desc.store([t0, col + half], o2)
+    else:
+        out = q_out_ptr + (tok64 * NUM_Q_HEADS + head) * HEAD_DIM
+        tl.store(out + offs, o1, mask=t_mask & is_q)
+        tl.store(out + half + offs, o2, mask=t_mask & is_q)
+        # Keep the normalized key in qkv as well; attention may read it.
+        tl.store(row + offs, o1, mask=t_mask & is_k)
+        tl.store(row + half + offs, o2, mask=t_mask & is_k)
 
     slot = tl.load(slot_mapping_ptr + tokens, mask=tokens < num_slots, other=-1)
     slot = slot.to(tl.int64)[:, None]
@@ -106,6 +148,38 @@ def _qk_norm_rope_cache_kernel(
     tl.store(v_cache_ptr + dst + half + offs, o2, mask=v_mask)
 
 
+# (BLOCK_T, num_warps); the first is the fixed launch.
+_QK_TILES = ((16, 4), (8, 2), (8, 4), (16, 8), (32, 4), (32, 8), (64, 8))
+
+
+def _prune_qk_tiles(configs, named_args, **kwargs):
+    """Token tiles above 16 only for buckets that fill them."""
+    args = {**named_args, **kwargs}
+    limit = max(16, args["t_bucket"])
+    return [c for c in configs if c.kwargs["BLOCK_T"] <= limit]
+
+
+@functools.cache
+def _qk_norm_rope_cache_tuned():
+    return triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_T": t}, num_warps=w, num_stages=2)
+            for t, w in _QK_TILES
+        ],
+        key=[
+            "NUM_Q_HEADS",
+            "NUM_KV_HEADS",
+            "HEAD_DIM",
+            "APPLY_ROPE",
+            "USE_TD",
+            "t_bucket",
+        ],
+        prune_configs_by={"early_config_prune": _prune_qk_tiles},
+        # k is normalized in place; the cache writes and q are idempotent.
+        restore_value=["qkv_ptr"],
+    )(_qk_norm_rope_cache_kernel)
+
+
 def qk_norm_rope_cache(
     qkv: torch.Tensor,
     positions: torch.Tensor,
@@ -119,6 +193,8 @@ def qk_norm_rope_cache(
     num_q_heads: int,
     num_kv_heads: int,
     head_dim: int,
+    tuned: bool | None = None,
+    use_td: bool | None = None,
 ) -> torch.Tensor:
     """Normalize and rotate q/k from `qkv` and write k/v into the cache.
 
@@ -136,6 +212,8 @@ def qk_norm_rope_cache(
         num_q_heads: Hq.
         num_kv_heads: Hkv.
         head_dim: D.
+        tuned: Override the autotuned / fixed launch choice (tests only).
+        use_td: Override the descriptor / pointer path choice (tests only).
 
     Returns:
         q: [T, Hq * D] bf16.
@@ -157,8 +235,11 @@ def qk_norm_rope_cache(
         strides = (0, 0, 0)
         block_size = 1
         num_slots = 0
-    grid = (triton.cdiv(num_tokens, _BLOCK_T), num_q_heads + 2 * num_kv_heads)
-    _qk_norm_rope_cache_kernel[grid](
+    heads = num_q_heads + 2 * num_kv_heads
+    tuned = use_kernel_autotune() if tuned is None else tuned
+    if use_td is None:
+        use_td = tuned and use_kernel_td(qkv, q)
+    args = (
         qkv,
         qkv.stride(0),
         q,
@@ -175,11 +256,24 @@ def qk_norm_rope_cache(
         *strides,
         block_size,
         eps,
+        token_bucket(num_tokens),
+    )
+    meta = dict(
         NUM_Q_HEADS=num_q_heads,
         NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim,
         APPLY_ROPE=cos_sin_cache is not None,
-        BLOCK_T=_BLOCK_T,
-        num_warps=4,
+        USE_TD=use_td,
     )
+    if tuned:
+
+        def grid(c):
+            return (triton.cdiv(num_tokens, c["BLOCK_T"]), heads)
+
+        _qk_norm_rope_cache_tuned()[grid](*args, **meta)
+    else:
+        grid_fixed = (triton.cdiv(num_tokens, _BLOCK_T), heads)
+        _qk_norm_rope_cache_kernel[grid_fixed](
+            *args, **meta, BLOCK_T=_BLOCK_T, num_warps=4, num_stages=2
+        )
     return q

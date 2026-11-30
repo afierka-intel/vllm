@@ -56,6 +56,9 @@ steps:
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
+    # Tuned launches take the first config of their list (the fixed launch
+    # config) without timing; the second command times the tuned launches.
+    VLLM_TRITON_FORCE_FIRST_CONFIG: "1"
   # The XPU package and the shared modules it relies on; `model.py` and
   # `ops/` are not imported on XPU.
   source_file_dependencies:
@@ -71,3 +74,9 @@ steps:
   commands:
     - cd tests
     - pytest -v -s models/flint/xpu
+    # Autotuning as served: timed picks, pruning, and the in-place kernels'
+    # restore_value (fused add-RMSNorm, q/k norm writing k back into qkv).
+    - >-
+      VLLM_TRITON_FORCE_FIRST_CONFIG=0 pytest -v -s
+      models/flint/xpu/test_ops.py
+      -k "tuned or (silu_and_mul_td and True) or (test_qk_norm_rope_cache and None and True and 300)"
