@@ -62,9 +62,20 @@ steps:
   - vllm/models/beam/__init__.py
   - vllm/models/beam/xpu/
   - vllm/transformers_utils/configs/beam.py
+  - vllm/model_executor/layers/quantization/modelopt.py
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/triton_moe.py
+  - vllm/model_executor/layers/fused_moe/moe_align_block_size.py
+  - vllm/triton_utils/
   - vllm/platforms/xpu.py
   - requirements/xpu.txt
   - tests/models/beam/xpu/
   commands:
     - cd tests
     - pytest -v -s models/beam/xpu
+    # Descriptor vs pointer loads at one tile: the first config of the tuned
+    # launches, without timing.
+    - >-
+      VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s
+      models/beam/xpu/test_moe.py::test_descriptor_loads_match_pointer_loads_bitwise

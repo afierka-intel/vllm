@@ -943,6 +943,16 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
                 )
         self.per_token_activation = activation_key == kNvfp4DynamicToken
 
+        # XPU has no native NVFP4 MoE kernel; the emulation backend runs there
+        # but is not validated, so it is never chosen automatically.
+        if current_platform.is_xpu() and moe_config.moe_backend == "auto":
+            raise NotImplementedError(
+                "ModelOpt NVFP4 MoE has no automatic backend on XPU. Beam "
+                "(`vllm/models/beam/xpu/`) runs its NVFP4 experts on its own "
+                "kernel; for other models, `--moe-backend emulation` selects "
+                "the dequantizing Triton emulation, which is not validated on XPU."
+            )
+
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
             config=self.moe,
             weight_key=kNvfp4Static,

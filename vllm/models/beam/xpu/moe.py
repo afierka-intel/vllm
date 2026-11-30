@@ -20,6 +20,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 
 from .activation import beam_silu_mul
+from .nvfp4 import beam_nvfp4_quant_config
 
 
 class BeamMLP(nn.Module):
@@ -71,7 +72,8 @@ class BeamSparseMoeBlock(nn.Module):
         super().__init__()
         config = vllm_config.model_config.hf_config
         parallel_config = vllm_config.parallel_config
-        quant_config = vllm_config.quant_config
+        # ModelOpt NVFP4 experts run the XPU NVFP4 W4A16 kernel (`nvfp4.py`).
+        quant_config = beam_nvfp4_quant_config(vllm_config.quant_config)
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
 
         self.gate = GateLinear(
