@@ -46,3 +46,25 @@ steps:
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'cd tests &&
       pytest -v -s models/language/pooling/test_auto_prefix_cache_support.py'
+
+- label: ":intel: (BMG) Beam"
+  key: beam-xpu
+  timeout_in_minutes: 40
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  # The XPU package and the shared modules it imports; `nvidia/` and `amd/`
+  # are not imported on XPU.
+  source_file_dependencies:
+  - vllm/models/beam/__init__.py
+  - vllm/models/beam/xpu/
+  - vllm/transformers_utils/configs/beam.py
+  - vllm/platforms/xpu.py
+  - requirements/xpu.txt
+  - tests/models/beam/xpu/
+  commands:
+    - cd tests
+    - pytest -v -s models/beam/xpu
