@@ -70,11 +70,11 @@ def _tuners():
 # `VLLM_BATCH_INVARIANT=1` runs, and `VLLM_TRITON_FORCE_FIRST_CONFIG=1`
 # takes). Literal values, (tuner, kwargs, num_warps, num_stages).
 FIXED_FIRST = [
-    # _rel_attention_kernel: decode (BLOCK_M <= 32), 33-127 rows, prefill.
+    # _rel_attention_kernel: decode (BLOCK_M <= 32), 33-64 rows, prefill.
     (lambda: rel_ops._rel_attention_tuner(16), {"BLOCK_N": 128}, 4, 2),
     (lambda: rel_ops._rel_attention_tuner(32), {"BLOCK_N": 128}, 4, 2),
     (lambda: rel_ops._rel_attention_tuner(64), {"BLOCK_N": 64}, 4, 2),
-    (lambda: rel_ops._rel_attention_tuner(128), {"BLOCK_N": 64}, 8, 2),
+    (lambda: rel_ops._rel_attention_tuner(32, True), {"BLOCK_N": 64}, 8, 2),
     # _k_group_kernel per token bucket.
     (lambda: linear_ops._k_group_kernel_tuned(16), {"BM": 16, "BN": 32}, 4, 2),
     (lambda: linear_ops._k_group_kernel_tuned(128), {"BM": 16, "BN": 64}, 4, 2),
@@ -225,7 +225,10 @@ def _nvfp4_experts(tokens: int):
 
 # (tuner, the reference test that launches it on a fresh key).
 TUNED_LAUNCHES: dict[str, tuple[Callable[[], Any], Callable[[], None]]] = {
-    "rel_attention_prefill": (lambda: rel_ops._rel_attention_tuner(128), _rel_prefill),
+    "rel_attention_prefill": (
+        lambda: rel_ops._rel_attention_tuner(32, True),
+        _rel_prefill,
+    ),
     "rel_attention_decode": (lambda: rel_ops._rel_attention_tuner(16), _rel_decode),
     "rel_decode_combine": (
         attention_ops._rel_decode_combine_kernel_tuned,
