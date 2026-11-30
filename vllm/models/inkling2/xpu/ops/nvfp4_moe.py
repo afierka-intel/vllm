@@ -5,8 +5,9 @@
 (upstream `b7186d137a`).
 
 Adapted: W4A16 only (bf16 activations, no activation QDQ), plus a
-split-dots path for small batches, a tensor-descriptor load of the packed
-weight tile (`USE_TD`, RFC vllm-project/vllm#42545), the config's launch
+split-dots path for small batches, an opt-in tensor-descriptor load of the
+packed weight tile (`USE_TD`, RFC vllm-project/vllm#42545; off by default,
+see `use_nvfp4_moe_td`), the config's launch
 options, and tiles autotuned per path with the fixed config first. The
 shared kernel is unchanged.
 
@@ -145,8 +146,21 @@ def default_config(num_tokens: int, num_local_experts: int) -> dict:
 
 def use_nvfp4_moe_td(weight: torch.Tensor, use_td: bool | None = None) -> bool:
     """Whether `nvfp4_moe_w4a16` loads the packed tiles of `weight` through
-    a tensor descriptor: `use_kernel_td(use_td)` (the autotuned launches)
-    and a per-expert `[N, K // 2]` descriptor of 16-byte aligned rows."""
+    a tensor descriptor: only when asked for (`use_td=True`, or
+    `VLLM_TRITON_USE_TD=1` when `use_td` is None), on the autotuned launches
+    (`use_kernel_td`), for a per-expert `[N, K // 2]` descriptor of 16-byte
+    aligned rows. Unlike the other kernels of this package, unset means off.
+    """
+    # FIXME(triton-xpu): the tensor-descriptor path is off by default here.
+    # The descriptor load of the [BLOCK_N, BLOCK_K // 2] uint8 weight tile
+    # lowers to one-row 2D block reads (1 byte per lane), which makes this
+    # kernel 2.4x slower than the pointer loads and Inkling-2-Mini ~30 %
+    # slower end to end on an Arc Pro B70. Default it back to
+    # `use_kernel_td(use_td)` once the Triton XPU backend issue is fixed.
+    if use_td is None:
+        from vllm import envs
+
+        use_td = envs.VLLM_TRITON_USE_TD is True
     return use_kernel_td(use_td) and tensor_descriptor_compatible(weight)
 
 

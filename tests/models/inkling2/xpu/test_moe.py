@@ -374,6 +374,20 @@ def test_nvfp4_descriptor_path_matches_pointer_path_bitwise(
     assert torch.equal(outs[0].nan_to_num(), outs[1].nan_to_num())
 
 
+def test_nvfp4_descriptor_path_is_opt_in(kernel_env):
+    """The NVFP4 kernel takes its tensor-descriptor path only when asked
+    for, while the other kernels follow `VLLM_TRITON_USE_TD` (unset: on)."""
+    weight = torch.zeros(2, 256, 128, dtype=torch.uint8, device=DEVICE)
+    kernel_env(VLLM_TRITON_USE_TD="", VLLM_BATCH_INVARIANT="0")
+    assert not use_nvfp4_moe_td(weight)
+    assert use_nvfp4_moe_td(weight, True)
+    kernel_env(VLLM_TRITON_USE_TD="1")
+    assert use_nvfp4_moe_td(weight)
+    assert not use_nvfp4_moe_td(weight, False)
+    kernel_env(VLLM_TRITON_USE_TD="0")
+    assert not use_nvfp4_moe_td(weight)
+
+
 @pytest.mark.parametrize("split", [True, False])
 @pytest.mark.parametrize("n,k,block_m", [(2304, 2304, 16), (4608, 4608, 32)])
 def test_nvfp4_kernel_every_finite_scale_code(n, k, block_m, split):
