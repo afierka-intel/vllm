@@ -211,7 +211,10 @@ class FlintAttention(nn.Module):
             assert self.rotary_emb.is_neox_style
             assert self.rotary_emb.rotary_dim == self.head_dim
         is_sliding = config.layer_types[layer_idx] == "sliding_attention"
-        self.softmax_offset = make_attention_sink(self.num_heads, torch.float32)
+        # XPU FLASH_ATTN reads the sinks in the activation dtype; an fp32 sink
+        # tensor would be read as bf16 pairs (wrong sink per head). The
+        # checkpoint stores them in bf16, so this is exact.
+        self.softmax_offset = make_attention_sink(self.num_heads, torch.bfloat16)
         self.attn = Attention(
             self.num_heads,
             self.head_dim,

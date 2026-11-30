@@ -10,8 +10,15 @@ import subprocess
 import sys
 
 import pytest
+import torch
 
-from tests.models.flint.xpu.utils import TINY_CONFIG, requires_xpu, write_config
+from tests.models.flint.xpu.utils import (
+    TINY_CONFIG,
+    random_checkpoint,
+    ref_prompt_logprobs,
+    requires_xpu,
+    write_config,
+)
 from vllm import SamplingParams
 
 pytestmark = requires_xpu
@@ -132,3 +139,26 @@ def test_tiny_model_decode_matches_prefill(vllm_runner, tmp_path):
         assert lps[token].rank == 1, step
         decode_lp = decoded.logprobs[step][token].logprob
         assert abs(decode_lp - lps[token].logprob) < 0.05, step
+
+
+def test_tiny_model_matches_torch_reference(vllm_runner, tmp_path):
+    """Seeded random weights (a distinct learned sink per head), every layer
+    type, a prompt longer than the sliding window: vLLM's prompt logprobs
+    match an fp32 torch reference written from the architecture."""
+    prompt = [(7 * t + 3) % TINY_CONFIG["vocab_size"] for t in range(100)]
+    model = random_checkpoint(tmp_path, TINY_CONFIG)
+    kwargs = _engine_kwargs(load_format="auto")
+    with vllm_runner(model, **kwargs) as vllm:
+        out = vllm.llm.generate(
+            [{"prompt_token_ids": prompt}],
+            SamplingParams(max_tokens=1, temperature=0, prompt_logprobs=0),
+        )[0]
+    got = torch.tensor(
+        [out.prompt_logprobs[t + 1][prompt[t + 1]].logprob for t in range(99)]
+    )
+    ref = ref_prompt_logprobs(tmp_path, TINY_CONFIG, prompt)
+    err = (got - ref).abs()
+    # bf16 activations (rounded residual stream, projections) vs fp32 through
+    # six layers: mean 0.023, max 0.15 measured on B70. Sinks read with the
+    # wrong dtype (each head getting another head's sink) give a mean of 0.31.
+    assert err.mean() < 0.05 and err.max() < 0.25, (err.mean(), err.max())

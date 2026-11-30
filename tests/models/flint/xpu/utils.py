@@ -147,3 +147,137 @@ def assert_rope_close(actual, expected, x, w, eps: float = EPS):
         f"{int((err > bound).sum())} of {err.numel()} elements, "
         f"max excess {float((err - bound).max()):.3e}"
     )
+
+
+def random_checkpoint(path, config: dict[str, Any], seed: int = 0) -> str:
+    """Write `config` plus seeded random bf16 weights (HF tensor names, a
+    distinct sink logit per head) as a loadable checkpoint in `path`."""
+    from safetensors.torch import save_file
+
+    g = torch.Generator().manual_seed(seed)
+    h, d = config["hidden_size"], config["head_dim"]
+    nq, nkv = config["num_attention_heads"], config["num_key_value_heads"]
+
+    def rnd(*shape, scale=0.05):
+        return (scale * torch.randn(*shape, generator=g)).bfloat16()
+
+    def norm(n):
+        return (1.0 + 0.1 * torch.randn(n, generator=g)).bfloat16()
+
+    def mlp(prefix, inter):
+        return {
+            f"{prefix}.gate_proj.weight": rnd(inter, h),
+            f"{prefix}.up_proj.weight": rnd(inter, h),
+            f"{prefix}.down_proj.weight": rnd(h, inter),
+        }
+
+    w = {
+        "model.embed_tokens.weight": rnd(config["vocab_size"], h, scale=1.0),
+        "model.norm.weight": norm(h),
+        "lm_head.weight": rnd(config["vocab_size"], h),
+    }
+    for i in range(config["num_hidden_layers"]):
+        p = f"model.layers.{i}."
+        w |= {
+            p + "input_layernorm.weight": norm(h),
+            p + "post_attention_layernorm.weight": norm(h),
+            p + "self_attn.q_proj.weight": rnd(nq * d, h),
+            p + "self_attn.k_proj.weight": rnd(nkv * d, h),
+            p + "self_attn.v_proj.weight": rnd(nkv * d, h),
+            p + "self_attn.o_proj.weight": rnd(h, nq * d),
+            p + "self_attn.q_norm.weight": norm(d),
+            p + "self_attn.k_norm.weight": norm(d),
+            p + "self_attn.softmax_offset": torch.linspace(-2.0, 4.0, nq).bfloat16(),
+        }
+        if i in config["mlp_only_layers"]:
+            w |= mlp(p + "mlp", config["intermediate_size"])
+        else:
+            w[p + "mlp.gate.weight"] = rnd(config["num_experts"], h, scale=0.5)
+            w |= mlp(p + "mlp.shared_expert", config["shared_expert_intermediate_size"])
+            for e in range(config["num_experts"]):
+                w |= mlp(f"{p}mlp.experts.{e}", config["moe_intermediate_size"])
+    save_file(
+        {k: v.contiguous() for k, v in w.items()}, str(path / "model.safetensors")
+    )
+    write_config(path, config)
+    return str(path)
+
+
+def ref_prompt_logprobs(path, config: dict[str, Any], ids: list[int]) -> torch.Tensor:
+    """fp32 torch reference of Flint (written from the architecture, not from
+    vLLM): log-probability of each `ids[t + 1]` given `ids[: t + 1]`."""
+    import math
+
+    from safetensors.torch import load_file
+
+    w = {k: v.float() for k, v in load_file(str(path / "model.safetensors")).items()}
+    eps, d = config["rms_norm_eps"], config["head_dim"]
+    nq, nkv = config["num_attention_heads"], config["num_key_value_heads"]
+    t = len(ids)
+    pos = torch.arange(t)
+
+    def rms(x, wt):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * wt
+
+    def mlp(prefix, x):
+        gate = x @ w[prefix + "gate_proj.weight"].t()
+        up = x @ w[prefix + "up_proj.weight"].t()
+        return (torch.nn.functional.silu(gate) * up) @ w[
+            prefix + "down_proj.weight"
+        ].t()
+
+    r = w["model.embed_tokens.weight"][torch.tensor(ids)]
+    cos_sin = rope_cos_sin(t, d)
+    half = d // 2
+    for i in range(config["num_hidden_layers"]):
+        p = f"model.layers.{i}."
+        x = rms(r, w[p + "input_layernorm.weight"])
+        q = rms(
+            (x @ w[p + "self_attn.q_proj.weight"].t()).view(t, nq, d),
+            w[p + "self_attn.q_norm.weight"],
+        )
+        k = rms(
+            (x @ w[p + "self_attn.k_proj.weight"].t()).view(t, nkv, d),
+            w[p + "self_attn.k_norm.weight"],
+        )
+        v = (x @ w[p + "self_attn.v_proj.weight"].t()).view(t, nkv, d)
+        if i not in config["no_rope_layer_indices"]:
+            cos, sin = cos_sin[:, None, :half], cos_sin[:, None, half:]
+            q = torch.cat(
+                [
+                    q[..., :half] * cos - q[..., half:] * sin,
+                    q[..., half:] * cos + q[..., :half] * sin,
+                ],
+                -1,
+            )
+            k = torch.cat(
+                [
+                    k[..., :half] * cos - k[..., half:] * sin,
+                    k[..., half:] * cos + k[..., :half] * sin,
+                ],
+                -1,
+            )
+        k, v = k.repeat_interleave(nq // nkv, 1), v.repeat_interleave(nq // nkv, 1)
+        s = torch.einsum("thd,shd->hts", q, k) / math.sqrt(d)
+        allowed = pos[None, :] <= pos[:, None]
+        if config["layer_types"][i] == "sliding_attention":
+            allowed &= (pos[:, None] - pos[None, :]) < config["sliding_window"]
+        s = s.masked_fill(~allowed[None], float("-inf"))
+        sink = w[p + "self_attn.softmax_offset"].view(nq, 1, 1).expand(nq, t, 1)
+        prob = torch.softmax(torch.cat([s, sink], -1), -1)[..., :t]
+        a = torch.einsum("hts,shd->thd", prob, v).reshape(t, nq * d)
+        r = r + a @ w[p + "self_attn.o_proj.weight"].t()
+        x = rms(r, w[p + "post_attention_layernorm.weight"])
+        if i in config["mlp_only_layers"]:
+            r = r + mlp(p + "mlp.", x)
+            continue
+        scores = torch.sigmoid(x @ w[p + "mlp.gate.weight"].t())
+        top_w, top_i = scores.topk(config["num_experts_per_tok"], -1)
+        top_w = top_w / top_w.sum(-1, keepdim=True)
+        m = mlp(p + "mlp.shared_expert.", x)
+        for e in top_i.unique().tolist():
+            rows, slot = (top_i == e).nonzero(as_tuple=True)
+            m[rows] += top_w[rows, slot, None] * mlp(f"{p}mlp.experts.{e}.", x[rows])
+        r = r + m
+    logits = rms(r, w["model.norm.weight"]) @ w["lm_head.weight"].t()
+    return torch.log_softmax(logits, -1)[torch.arange(t - 1), torch.tensor(ids[1:])]
