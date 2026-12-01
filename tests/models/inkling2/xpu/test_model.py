@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 on XPU at model level: the platform dispatch and its import
-isolation, the features XPU rejects (image inputs, LoRA, FP8 KV, BF16
-experts), the loop controllers, and tiny random-weight engines of both
-architectures (TP=1, BF16 KV), with their routed-experts capture and the
-DSpark draft."""
+isolation, the features XPU rejects (LoRA, FP8 KV, BF16 experts, FP16,
+pipeline parallelism), the vision tower wiring, the loop controllers, and
+tiny random-weight engines of both architectures (TP=1, BF16 KV), with their
+routed-experts capture and the DSpark draft."""
 
 import json
 import subprocess
@@ -91,8 +91,27 @@ def _vllm_config(tmp_path, config=TINY_CONFIG, cache_dtype="auto", **model_kwarg
     )
 
 
+# TINY_CONFIG with the small vision encoder of `test_vision.py`.
+TINY_VISION_CONFIG = {
+    **TINY_CONFIG,
+    "vision_config": {
+        "temporal_patch_size": 2,
+        "native_patch_size": 20,
+        "adapter_merge_size": 2,
+        "projection_hidden_dim": 256,
+        "projector_bias": False,
+        "hidden_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "mlp_ratio": 4.0,
+        "posemb_grid_size": 32,
+        "layer_norm_eps": 1e-5,
+    },
+}
+
+
 @pytest.mark.parametrize(
-    "model_kwargs,rejected",
+    "model_kwargs,has_tower",
     [
         ({"limit_mm_per_prompt": {"image": 0}}, False),
         ({"limit_mm_per_prompt": {}, "language_model_only": True}, False),
@@ -100,25 +119,63 @@ def _vllm_config(tmp_path, config=TINY_CONFIG, cache_dtype="auto", **model_kwarg
     ],
     ids=["no-images", "language-model-only", "default-image-limit"],
 )
-def test_image_inputs_are_rejected_at_model_init(tmp_path, model_kwargs, rejected):
-    """Text-only serving (an image limit of 0, or `--language-model-only`)
-    passes the model-init gate; the default image limit fails it, naming
-    both ways to serve text only."""
-    from vllm.models.inkling2.xpu.model import (
-        _check_platform_support,
-        xpu_unsupported_features,
-    )
+def test_vision_tower_is_built_with_an_image_limit(
+    tmp_path, dist_init, model_kwargs, has_tower
+):
+    """Image inputs pass the model-init gate; the vision encoder is built only
+    when the image limit is above 0 (text-only serving skips it)."""
+    from vllm.models.inkling2.xpu.model import xpu_unsupported_features
 
-    config = _vllm_config(tmp_path, **model_kwargs)
-    features = xpu_unsupported_features(config)
-    if not rejected:
-        assert features == []
-        _check_platform_support(config)
-        return
-    assert [f.split(" (")[0] for f in features] == ["image inputs"]
-    with pytest.raises(NotImplementedError, match="--language-model-only") as error:
-        _check_platform_support(config)
-    assert "--limit-mm-per-prompt" in str(error.value)
+    config = _vllm_config(tmp_path, TINY_VISION_CONFIG, **model_kwargs)
+    assert xpu_unsupported_features(config) == []
+    model = _build_model(config)
+    assert (model.visual is not None) == has_tower
+
+
+@torch.inference_mode()
+def test_vision_weights_load_and_embeddings_merge(tmp_path, dist_init):
+    """The `model.visual.*` checkpoint tensors (separate q/k/v) load into the
+    encoder, and `embed_multimodal` gives one embedding row per merged patch,
+    which `embed_input_ids` places at the image placeholder rows."""
+    config = _vllm_config(tmp_path, TINY_VISION_CONFIG, limit_mm_per_prompt={})
+    model = _build_model(config)
+    g = torch.Generator().manual_seed(0)
+    weights, expected = [], {}
+    for name, param in model.visual.named_parameters():
+        value = (torch.randn(param.shape, generator=g) * 0.05).bfloat16().to(DEVICE)
+        if name.endswith(("ln_1.weight", "ln_2.weight", "ln_pre.weight")):
+            value = torch.ones_like(value)
+        expected[name] = value
+        if ".qkv_proj." in name:
+            for proj, chunk in zip(("q_proj", "k_proj", "v_proj"), value.chunk(3)):
+                checkpoint_name = name.replace("qkv_proj", proj)
+                weights.append((f"model.visual.{checkpoint_name}", chunk))
+        else:
+            weights.append((f"model.visual.{name}", value))
+    # Only the text tensors are missing.
+    with pytest.raises(ValueError, match="Missing checkpoint tensors") as error:
+        model.load_weights(weights)
+    assert "visual." not in str(error.value)
+    for name, param in model.visual.named_parameters():
+        assert torch.equal(param, expected[name]), name
+
+    grids = [(1, 2, 3), (1, 1, 1)]
+    pixels = torch.randint(-1, 256, (7, 40, 40, 3), generator=g)
+    pixels = pixels.bfloat16().to(DEVICE)
+    grid_thw = torch.tensor(grids)
+    embeds = model.embed_multimodal(vision_pixels=pixels, vision_grid_thw=grid_thw)
+    assert [tuple(e.shape) for e in embeds] == [(6, 512), (1, 512)]
+    assert torch.equal(torch.cat(embeds), model.visual(pixels, grid_thw))
+    assert torch.isfinite(torch.cat(embeds)).all()
+
+    model.model.embed_tokens.weight.normal_(0, 0.05)
+    model.model.embed_norm.weight.fill_(1.0)
+    ids = torch.arange(20, device=DEVICE)
+    is_mm = torch.zeros(20, dtype=torch.bool, device=DEVICE)
+    is_mm[3:9] = is_mm[12] = True
+    merged = model.embed_input_ids(ids, embeds, is_multimodal=is_mm)
+    assert torch.equal(merged[is_mm], torch.cat(embeds).to(merged.dtype))
+    assert torch.equal(merged[~is_mm], model.embed_input_ids(ids)[~is_mm])
 
 
 @pytest.mark.parametrize(
