@@ -49,9 +49,9 @@ steps:
 
 - label: ":intel: (BMG) Inkling 2"
   key: inkling2-xpu
-  # Both commands together take about 27 min cold (empty Triton cache) on
-  # one B70.
-  timeout_in_minutes: 60
+  # Both commands together took 22-51 min cold (empty Triton cache) on one
+  # B70 in our runs.
+  timeout_in_minutes: 90
   device: intel_gpu_k8s
   num_devices: 1
   resource_claim_template: b70-1
@@ -61,8 +61,8 @@ steps:
     # The first config of every autotuned launch, i.e. its fixed launch
     # config, without timing; test_autotune.py covers the tuned path.
     VLLM_TRITON_FORCE_FIRST_CONFIG: "1"
-  # The XPU package and the shared modules it imports; `nvidia/` is not
-  # imported on XPU.
+  # The XPU package, the shared modules it imports and the model registry
+  # (its model-info cache); `nvidia/` is not imported on XPU.
   source_file_dependencies:
   - vllm/models/inkling2/__init__.py
   - vllm/models/inkling2/configs.py
@@ -75,6 +75,10 @@ steps:
   - vllm/model_executor/layers/fused_moe/moe_align_block_size.py
   - vllm/model_executor/layers/fused_moe/utils.py
   - vllm/v1/attention/backends/flash_attn.py
+  - vllm/v1/attention/backends/utils.py
+  - vllm/v1/core/single_type_kv_cache_manager.py
+  - vllm/v1/kv_cache_interface.py
+  - vllm/model_executor/models/registry.py
   - vllm/compilation/breakable_cudagraph.py
   - vllm/platforms/xpu.py
   - requirements/xpu.txt

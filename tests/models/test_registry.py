@@ -277,6 +277,29 @@ def test_lazy_modelinfo_package_attempts_cache_load(monkeypatch):
     assert loaded_hashes[0]
 
 
+def test_lazy_modelinfo_cache_file_is_per_platform(monkeypatch):
+    """`vllm.models.<name>` packages export a different class per platform
+    (e.g. Inkling2 has LoRA on CUDA only), so hosts on different platforms
+    that share VLLM_CACHE_ROOT must not read each other's model info."""
+    from types import SimpleNamespace
+
+    from vllm import platforms
+    from vllm.platforms.interface import PlatformEnum
+
+    model = _LazyRegisteredModel(
+        module_name="vllm.models.inkling2",
+        class_name="Inkling2ForConditionalGeneration",
+    )
+    names = []
+    for platform in (PlatformEnum.CUDA, PlatformEnum.ROCM, PlatformEnum.XPU):
+        monkeypatch.setattr(
+            platforms, "_current_platform", SimpleNamespace(_enum=platform)
+        )
+        names.append(model._get_cache_filename())
+
+    assert len(set(names)) == 3, names
+
+
 # Runs in a fresh interpreter (see the test below) so that nothing imported by
 # this test module or its conftest can mask what the registry itself imports.
 _MODELINFO_CACHE_IMPORT_BOUNDARY_SCRIPT = """
@@ -312,7 +335,7 @@ cache_file = model._get_cache_dir() / model._get_cache_filename()
 assert not cache_file.exists(), "VLLM_CACHE_ROOT is not empty"
 
 # Cache miss: the model class is inspected in a subprocess and the result is
-# written to VLLM_CACHE_ROOT/modelinfos/<module>-<class>.json.
+# written to VLLM_CACHE_ROOT/modelinfos/<module>-<class>-<platform>.json.
 saved = model.inspect_model_cls()
 assert cache_file.exists(), "model-info cache file was not written"
 assert_clean("after the model-info cache save")
