@@ -323,8 +323,14 @@ class Inkling2Model(nn.Module):
 def xpu_unsupported_features(vllm_config: VllmConfig) -> list[str]:
     """The requested features of an Inkling2 model that XPU does not run, so
     the model rejects them at init: image inputs (an image limit above 0),
-    LoRA and the DSpark draft."""
+    LoRA, the DSpark draft, pipeline parallelism and a model dtype other
+    than BF16."""
     unsupported = []
+    model_dtype = vllm_config.model_config.dtype
+    if model_dtype != torch.bfloat16:
+        unsupported.append(f"dtype {model_dtype} (use --dtype bfloat16)")
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
+        unsupported.append("pipeline parallelism")
     mm_config = vllm_config.model_config.multimodal_config
     if mm_config is not None and mm_config.get_limit_per_prompt("image"):
         unsupported.append(_IMAGE_INPUTS)
@@ -380,8 +386,13 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsEa
         super().__init__()
         config: Inkling2MMConfig = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
-        assert quant_config is None or isinstance(quant_config, Inkling2QuantConfig)
-        assert vllm_config.parallel_config.pipeline_parallel_size == 1
+        if quant_config is not None and not isinstance(
+            quant_config, Inkling2QuantConfig
+        ):
+            raise ValueError(
+                "Inkling2 on XPU supports only the checkpoints' own quantization "
+                f"(`inkling2`), got {quant_config.get_name()}"
+            )
         if vllm_config.model_config.enable_prompt_embeds:
             # The reference applies embed_norm to raw input embeddings, which
             # cannot be told apart from already-normalized ones here.
@@ -455,6 +466,9 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsEa
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())

@@ -119,6 +119,33 @@ def test_image_inputs_are_rejected_at_model_init(tmp_path, model_kwargs, rejecte
     assert "--limit-mm-per-prompt" in str(error.value)
 
 
+@pytest.mark.parametrize(
+    "setting,message",
+    [
+        ("dtype", "dtype torch.float16 (use --dtype bfloat16)"),
+        ("pipeline_parallel", "pipeline parallelism"),
+    ],
+)
+def test_fp16_and_pipeline_parallel_are_rejected_at_model_init(
+    tmp_path, setting, message
+):
+    """FP16 weights and PP > 1 fail at model init with a message, before
+    the BF16-only conv cache or the single-stage model is built."""
+    from vllm.models.inkling2.xpu.model import (
+        _check_platform_support,
+        xpu_unsupported_features,
+    )
+
+    config = _vllm_config(tmp_path)
+    if setting == "dtype":
+        config.model_config.dtype = torch.float16
+    else:
+        config.parallel_config.pipeline_parallel_size = 2
+    assert xpu_unsupported_features(config) == [message]
+    with pytest.raises(NotImplementedError, match=message.split(" (")[0]):
+        _check_platform_support(config)
+
+
 def test_lora_is_rejected_at_config(tmp_path):
     """The XPU classes do not implement `SupportsLoRA`, so a LoRA config
     fails when the engine config is built."""
