@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """XPU copy of `vllm/models/inkling2/nvidia/model.py` (upstream `b7186d137a`).
-Adapted: text only (no vision tower; its checkpoint weights are skipped);
-plain TP all-reduces (no fused all-reduce workspace or sequence parallel); no
-SM12x LM-head GEMM; LoRA and image inputs are rejected at init.
+Adapted: plain TP all-reduces (no fused all-reduce workspace or sequence
+parallel); no SM12x LM-head GEMM; the vision encoder runs eagerly (encoder
+CUDA graphs are CUDA-only); LoRA is rejected at init.
 
 Decoder layers are tied together by block attention residuals: instead of a
 single residual stream, each sublayer input is a learned softmax mix over the
@@ -52,11 +52,7 @@ from .ops.attention import compute_log_scaling_tau
 from .ops.attn_res import attn_res
 from .ops.norm import rms_norm
 from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ShortConv
-
-_IMAGE_INPUTS = (
-    "image inputs (the vision tower is not supported on XPU; serve text only "
-    "with --language-model-only or --limit-mm-per-prompt '{\"image\": 0}')"
-)
+from .vision import Inkling2VisionEncoder
 
 
 class Inkling2RMSNorm(nn.Module):
@@ -322,17 +318,14 @@ class Inkling2Model(nn.Module):
 
 def xpu_unsupported_features(vllm_config: VllmConfig) -> list[str]:
     """The requested features of an Inkling2 model that XPU does not run, so
-    the model rejects them at init: image inputs (an image limit above 0),
-    LoRA, pipeline parallelism and a model dtype other than BF16."""
+    the model rejects them at init: LoRA, pipeline parallelism and a model
+    dtype other than BF16."""
     unsupported = []
     model_dtype = vllm_config.model_config.dtype
     if model_dtype != torch.bfloat16:
         unsupported.append(f"dtype {model_dtype} (use --dtype bfloat16)")
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
         unsupported.append("pipeline parallelism")
-    mm_config = vllm_config.model_config.multimodal_config
-    if mm_config is not None and mm_config.get_limit_per_prompt("image"):
-        unsupported.append(_IMAGE_INPUTS)
     if vllm_config.lora_config is not None:
         unsupported.append("LoRA")
     return unsupported
@@ -394,6 +387,13 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsEa
         _check_platform_support(vllm_config)
         self.config = config
         self.text_config = text_config = config.text_config
+        self.visual = (
+            Inkling2VisionEncoder(config.vision_config, text_config.hidden_size)
+            if config.vision_config is not None
+            and vllm_config.model_config.multimodal_config is not None
+            and vllm_config.model_config.multimodal_config.get_limit_per_prompt("image")
+            else None
+        )
         model_cls: type[Inkling2Model] = Inkling2Model
         if text_config.loop_config is not None:
             from .loop import Inkling2LoopModel
@@ -422,11 +422,15 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsEa
         raise ValueError("Only image modality is supported")
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
-        if kwargs.get("vision_pixels") is not None:
-            raise NotImplementedError(
-                f"Inkling2 on XPU does not support {_IMAGE_INPUTS}"
-            )
-        return ()
+        patches = kwargs.get("vision_pixels")
+        grid_thw = kwargs.get("vision_grid_thw")
+        if patches is None or grid_thw is None:
+            return ()
+        assert isinstance(patches, torch.Tensor)
+        assert isinstance(grid_thw, torch.Tensor)
+        assert self.visual is not None
+        embeds = self.visual(patches, grid_thw)
+        return embeds.split(grid_thw.prod(-1).tolist())
 
     def embed_input_ids(
         self,
@@ -475,9 +479,11 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsEa
         }
         loaded: set[str] = set()
         loaded_shards: set[tuple[str, int]] = set()
+        visual_weights: list[tuple[str, torch.Tensor]] = []
         for name, weight in weights:
-            # The vision tower is not built on XPU.
             if name.startswith("model.visual."):
+                if self.visual is not None:
+                    visual_weights.append((name.removeprefix("model.visual."), weight))
                 continue
             for old, new in self._renames:
                 name = name.replace(old, new)
@@ -519,6 +525,8 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsEa
             fused = next(f for f in num_shards if f in name)
             if count == num_shards[fused]:
                 loaded.add(name)
+        if self.visual is not None:
+            loaded |= {f"visual.{n}" for n in self.visual.load_weights(visual_weights)}
         if missing := params.keys() - loaded:
             raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
         return loaded
