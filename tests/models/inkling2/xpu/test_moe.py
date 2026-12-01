@@ -652,6 +652,7 @@ def test_mxfp8_fused_moe_needs_deinterleaved_rows():
         num_experts=num_global,
         **_situ_activation(GATE_CAP, UP_CAP),
     )
+    moe.prepack_weights()
     a, a_scale = x, None
     if experts.quantize_activations:
         a, a_scale = quantize_mxfp8_activations(x)
@@ -814,11 +815,24 @@ def test_nvfp4_experts_batch_invariant(kernel_env, model: str):
 
 
 REQUIREMENT_ERROR = (
-    r"vllm-xpu-kernels >= 0\.1\.17 \(XpuFusedMoe with SiTU and _uses_xe2\)"
+    r"vllm-xpu-kernels >= 0\.1\.18 "
+    r"\(XpuFusedMoe with SiTU, _uses_xe2 and prepack_weights\)"
 )
 
 
 class _FusedMoeWithSitu:
+    def __init__(
+        self, w13, *, activation_situ_beta=None, activation_situ_linear_beta=None
+    ):
+        pass
+
+    def prepack_weights(self):
+        pass
+
+
+class _FusedMoePrepackInInit:
+    """0.1.17: SiTU and `_uses_xe2`, relayout in the constructor."""
+
     def __init__(
         self, w13, *, activation_situ_beta=None, activation_situ_linear_beta=None
     ):
@@ -836,15 +850,17 @@ class _FusedMoeWithoutSitu:
         (_FusedMoeWithSitu, True, True),
         # 0.1.13-0.1.16: SiTU, but no `_uses_xe2`.
         (_FusedMoeWithSitu, False, False),
+        (_FusedMoePrepackInInit, True, False),
         (_FusedMoeWithoutSitu, True, False),
     ],
 )
 def test_fused_moe_support_check(fused_moe, has_xe2_query, supported):
     """A vllm-xpu-kernels fused-MoE interface without `_uses_xe2` (from
-    `_uses_xe2_grouped_gemm`, added in 0.1.17) or without the SiTU betas
-    (since 0.1.13) fails at model init with an error naming the requirement
-    (stand-in modules of the external package); a complete one passes, as
-    does the installed release."""
+    `_uses_xe2_grouped_gemm`, added in 0.1.17), without the SiTU betas
+    (since 0.1.13) or without `prepack_weights` (since 0.1.18) fails at
+    model init with an error naming the requirement (stand-in modules of the
+    external package); a complete one passes, as does the installed
+    release."""
     from vllm_xpu_kernels import fused_moe_interface
 
     check_fused_moe_support(fused_moe_interface)

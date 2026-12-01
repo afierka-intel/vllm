@@ -65,15 +65,19 @@ def check_fused_moe_support(fused_moe_interface) -> None:
     """Fail at model init, before any weight is touched, unless the installed
     vllm-xpu-kernels `fused_moe_interface` has what the MXFP8 experts use:
     `XpuFusedMoe._uses_xe2` (from `_uses_xe2_grouped_gemm`, added in 0.1.17),
-    which `mxfp8_quantizes_activations` reads, and the SiTU betas of
-    `XpuFusedMoe` (since 0.1.13). The private module function stands in for
-    the private attribute it sets: a release that renames the function but
-    keeps the attribute is rejected here until this check follows it."""
+    which `mxfp8_quantizes_activations` reads, the SiTU betas of
+    `XpuFusedMoe` (since 0.1.13) and `XpuFusedMoe.prepack_weights` (since
+    0.1.18; before it the constructor relayouted the weights itself). The
+    private module function stands in for the private attribute it sets: a
+    release that renames the function but keeps the attribute is rejected
+    here until this check follows it."""
     import inspect
 
     params = inspect.signature(fused_moe_interface.XpuFusedMoe).parameters
-    if hasattr(fused_moe_interface, "_uses_xe2_grouped_gemm") and all(
-        name in params for name in _SITU_ARGS
+    if (
+        hasattr(fused_moe_interface, "_uses_xe2_grouped_gemm")
+        and hasattr(fused_moe_interface.XpuFusedMoe, "prepack_weights")
+        and all(name in params for name in _SITU_ARGS)
     ):
         return
     from importlib.metadata import PackageNotFoundError, version
@@ -83,8 +87,8 @@ def check_fused_moe_support(fused_moe_interface) -> None:
     except PackageNotFoundError:
         found = "unknown"
     raise NotImplementedError(
-        "Inkling 2 MXFP8 experts on XPU need vllm-xpu-kernels >= 0.1.17 "
-        f"(XpuFusedMoe with SiTU and _uses_xe2); found {found}"
+        "Inkling 2 MXFP8 experts on XPU need vllm-xpu-kernels >= 0.1.18 "
+        f"(XpuFusedMoe with SiTU, _uses_xe2 and prepack_weights); found {found}"
     )
 
 
@@ -141,21 +145,21 @@ class XpuMxfp8Experts:
     switch to it is not shown to be local to this class.
 
     Load-time memory: the de-interleave copies one expert at a time, but
-    `XpuFusedMoe` then builds the relayout (`[E, K, N]` on the xe_2 GEMM)
-    of the whole `w13` and `w2` of the local experts before it releases
-    the loaded storage. The extra peak per layer is therefore about the
-    local `w13` plus `w2` weights (on the xe_2 GEMM the scales are used as
-    loaded): 0.95 GiB for Inkling 2 Mini (TP1) and 2.85 GiB for Small
+    `XpuFusedMoe.prepack_weights` then builds the relayout (`[E, K, N]` on
+    the xe_2 GEMM) of the whole `w13` and `w2` of the local experts before
+    it releases the loaded storage. The extra peak per layer is therefore
+    about the local `w13` plus `w2` weights (on the xe_2 GEMM the scales are
+    used as loaded): 0.95 GiB for Inkling 2 Mini (TP1) and 2.85 GiB for Small
     (TP4), as for upstream `XPUExperts`.
 
     Args:
         weights: Per projection (`w13`, `w2`), the checkpoint weights
             `[E, N, K]` e4m3 and their e8m0 block scales `[E, N, K / 32]`
             (uint8), one per 32 along K: the layer's Parameters.
-            `deinterleave_rows` and then `XpuFusedMoe` rewrite them in place
-            (`.data`) into the kernel layout, so they stay module state and
-            the library's rebuild mark (`xpu_fused_moe`) is set on the `w13`
-            Parameter itself.
+            `deinterleave_rows` and then `XpuFusedMoe.prepack_weights`
+            rewrite them in place (`.data`) into the kernel layout, so they
+            stay module state and the library's rebuild mark
+            (`xpu_fused_moe`) is set on the `w13` Parameter itself.
         shapes: `(N, K)` of each projection.
         nvfp4: Must be False.
         topk: Slots per token.
@@ -201,6 +205,7 @@ class XpuMxfp8Experts:
             num_experts=w13.shape[0],
             **activation,
         )
+        self.moe.prepack_weights()
         self.quantize_activations = mxfp8_quantizes_activations(self.moe)
 
     def __call__(
