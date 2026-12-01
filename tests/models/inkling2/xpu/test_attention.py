@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 XPU attention kernels (`rel_attention`, the split-KV decode and
-its combine, gate/sink) against the fp32 reference of `utils.ref_attention`,
-on BF16 paged KV caches (pages 16, 64 (the XPU default) and 128)."""
+its combine, gate/sink, the DSpark draft block attention) against the fp32
+reference of `utils.ref_attention`, on BF16 paged KV caches (pages 16, 64
+(the XPU default) and 128)."""
 
 import pytest
 import torch
@@ -20,8 +21,10 @@ from tests.models.inkling2.xpu.utils import (
 from vllm.models.inkling2.xpu.ops import attention as attention_ops
 from vllm.models.inkling2.xpu.ops import rel_attention as rel_ops
 from vllm.models.inkling2.xpu.ops.attention import (
+    block_decode_attention,
     compute_log_scaling_tau,
     gate_sink,
+    plan_decode_attention,
     rel_decode_attention,
 )
 from vllm.models.inkling2.xpu.ops.rel_attention import (
@@ -349,6 +352,7 @@ def test_rel_decode_combine_every_tuned_config(query_lens):
             D=HEAD_DIM,
             NUM_SPLITS=num_splits,
             BLOCK_S=triton.next_power_of_2(num_splits),
+            GATED=True,
             **config.all_kwargs(),
         )
         _check_decode(out, num_tokens, expected)
@@ -559,6 +563,7 @@ def test_rel_decode_combine_reuses_jit_across_batches():
             NUM_SPLITS=num_splits,
             BLOCK_S=triton.next_power_of_2(num_splits),
             BLOCK_D=32,
+            GATED=True,
             num_warps=4,
         )
         added.append(len(kernel_cache) - before)
@@ -572,3 +577,150 @@ def test_rel_decode_combine_reuses_jit_across_batches():
         torch.testing.assert_close(out.float(), expected, atol=1e-2, rtol=1e-2)
 
     assert added == [1, 0, 0], added
+
+
+# The DSpark draft block attention: `block`-token requests over the draft
+# KV cache (context K/V from target features, then the block itself).
+_DRAFT_BLOCK, _DRAFT_WINDOW = 8, 64
+
+
+def _draft_case(page, context_lens=(5, 70, 150, 300), num_heads=6, num_kv_heads=2):
+    """Inputs of `block_decode_attention` for one block per request after
+    `context_lens` context keys, plus a padding request without keys; the
+    cache's slots past each sequence hold stale NaNs."""
+    g = torch.Generator().manual_seed(854)
+    block = _DRAFT_BLOCK
+    num_reqs = len(context_lens) + 1
+    num_pages = -(-(max(context_lens) + block) // page) + 1
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=g).bfloat16().to(DEVICE)
+
+    # The model's [blocks, block_size, kv_heads, (K | V)] cache layout.
+    kv = rand(num_reqs * num_pages, page, num_kv_heads, 2 * HEAD_DIM)
+    seq_lens = [n + block for n in context_lens] + [0]
+    for i, n in enumerate(seq_lens):
+        kv.view(num_reqs, num_pages * page, num_kv_heads, -1)[i, n:] = float("nan")
+    key_cache, value_cache = kv.split(HEAD_DIM, dim=-1)
+    block_table = torch.arange(num_reqs * num_pages, dtype=torch.int32, device=DEVICE)
+    return dict(
+        q=rand(block * num_reqs, num_heads, HEAD_DIM),
+        key_cache=key_cache,
+        value_cache=value_cache,
+        block_table=block_table.view(num_reqs, num_pages),
+        cache_seqlens=torch.tensor(seq_lens, dtype=torch.int32, device=DEVICE),
+        cu_seqlens_q=torch.arange(num_reqs + 1, device=DEVICE).int() * block,
+    )
+
+
+def _run_draft(inputs, is_local, num_splits):
+    q = inputs["q"]
+    out = torch.full((q.shape[0], q.shape[1] * HEAD_DIM), float("nan"), device=DEVICE)
+    out = out.bfloat16()
+    block_decode_attention(
+        q,
+        inputs["key_cache"],
+        inputs["value_cache"],
+        out,
+        block_table=inputs["block_table"],
+        cache_seqlens=inputs["cache_seqlens"],
+        cu_seqlens_q=inputs["cu_seqlens_q"],
+        block=_DRAFT_BLOCK,
+        window=_DRAFT_WINDOW + _DRAFT_BLOCK if is_local else 0,
+        num_splits=num_splits,
+    )
+    return out
+
+
+@pytest.mark.parametrize("page", [16, 64])
+@pytest.mark.parametrize("is_local", [True, False])
+@pytest.mark.parametrize("num_splits", [1, 3])
+@torch.inference_mode()
+def test_block_attention_anchored_window(page, is_local, num_splits):
+    """`tests/models/inkling2/test_dspark.py` on XPU: every query of a block
+    sees the whole block and, for local layers, the `window` positions
+    before the block; a padding request (no keys) comes out zero. Page 64
+    (the XPU default) takes the per-page descriptor K/V loads."""
+    inputs = _draft_case(page)
+    q, key_cache, value_cache = inputs["q"], inputs["key_cache"], inputs["value_cache"]
+    out = _run_draft(inputs, is_local, num_splits)
+    num_heads, num_kv_heads = q.shape[1], key_cache.shape[2]
+    out = out.view(-1, num_heads, HEAD_DIM)
+    block, window = _DRAFT_BLOCK, _DRAFT_WINDOW
+    num_pages = inputs["block_table"].shape[1]
+    group = num_heads // num_kv_heads
+    context_lens = inputs["cache_seqlens"].tolist()[:-1]
+    for i, n in enumerate(n - block for n in context_lens):
+        start = max(0, n - window) if is_local else 0
+        flat = slice(i * num_pages * page + start, i * num_pages * page + n + block)
+        keys = key_cache.flatten(0, 1)[flat].float().repeat_interleave(group, 1)
+        vals = value_cache.flatten(0, 1)[flat].float().repeat_interleave(group, 1)
+        rows = slice(i * block, (i + 1) * block)
+        scores = torch.einsum("qhd,khd->hqk", q[rows].float(), keys) * HEAD_DIM**-0.5
+        ref = torch.einsum("hqk,khd->qhd", scores.softmax(-1), vals)
+        torch.testing.assert_close(out[rows].float(), ref, atol=2e-2, rtol=2e-2)
+    assert (out[len(context_lens) * block :] == 0).all()
+
+
+@requires_first_config
+@pytest.mark.parametrize("is_local", [True, False])
+@pytest.mark.parametrize("num_splits", [1, 3])
+@torch.inference_mode()
+def test_block_attention_descriptor_path_matches_pointer_path(
+    kernel_env, is_local, num_splits
+):
+    """The draft's per-page descriptor K/V loads agree with the pointer
+    path to fp32 rounding at the same tile."""
+    inputs = _draft_case(64)
+    k, v = inputs["key_cache"], inputs["value_cache"]
+    group = inputs["q"].shape[1] // k.shape[2]
+    assert rel_ops.use_kv_descriptors(k, v, rel_ops._block_m(_DRAFT_BLOCK, group))
+    outs = []
+    for use_td in ("1", "0"):
+        kernel_env(VLLM_TRITON_USE_TD=use_td)
+        outs.append(_run_draft(inputs, is_local, num_splits))
+    assert not outs[0].isnan().any()
+    torch.testing.assert_close(outs[0], outs[1], atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("is_local", [True, False])
+@torch.inference_mode()
+def test_block_attention_graph_replays_new_lengths(is_local):
+    """A captured draft attention (split count from the batch alone, as the
+    draft plans it) replays the reference output for other KV lengths."""
+    inputs = _draft_case(64)
+    q, k = inputs["q"], inputs["key_cache"]
+    num_reqs = inputs["cache_seqlens"].shape[0]
+    num_splits = max(
+        1,
+        plan_decode_attention(
+            is_local,
+            num_reqs,
+            _DRAFT_BLOCK,
+            q.shape[1],
+            k.shape[2],
+            _DRAFT_WINDOW + _DRAFT_BLOCK if is_local else 0,
+        ),
+    )
+    out = torch.zeros(q.shape[0], q.shape[1] * HEAD_DIM, device=DEVICE).bfloat16()
+    kwargs = dict(
+        block_table=inputs["block_table"],
+        cache_seqlens=inputs["cache_seqlens"],
+        cu_seqlens_q=inputs["cu_seqlens_q"],
+        block=_DRAFT_BLOCK,
+        window=_DRAFT_WINDOW + _DRAFT_BLOCK if is_local else 0,
+        num_splits=num_splits,
+    )
+    args = (q, k, inputs["value_cache"], out)
+    block_decode_attention(*args, **kwargs)  # compile before capture
+    graph, capture = device_graph()
+    with capture:
+        block_decode_attention(*args, **kwargs)
+    # Within each request's written slots (13, 78, 158, 308).
+    for lens in ([13, 9, 120, 64, 0], [8, 78, 8, 300, 0]):
+        inputs["cache_seqlens"].copy_(torch.tensor(lens, device=DEVICE))
+        graph.replay()
+        expected = torch.zeros_like(out)
+        block_decode_attention(q, k, inputs["value_cache"], expected, **kwargs)
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+        assert (out[-_DRAFT_BLOCK:] == 0).all()

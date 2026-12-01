@@ -3,11 +3,12 @@
 """XPU copy of `vllm/models/inkling2/nvidia/ops/attention_sm90.py` (upstream
 `b7186d137a`).
 
-Adapted for XPU: BF16 KV only (the FP8 KV loads and the DSpark draft mode are
-removed), per-page tensor-descriptor K/V loads and autotuned key tiles.
+Adapted for XPU: BF16 KV only (the FP8 KV loads are removed), per-page
+tensor-descriptor K/V loads and autotuned key tiles.
 
 Inkling2 relative-bias paged attention (Triton), for prefill and for the
-split-KV decode/verify launches of `ops/attention.py`. It reads the sheared
+split-KV decode/verify launches of `ops/attention.py`, and (`DRAFT`) the
+DSpark draft's block attention. It reads the sheared
 relative logits of `attention_prologue`: column `c` of token `t` holds key
 `c + cdiv(past + tile_end, 128) * 128 - (E + 256)`, where `tile_end` ends
 the token's 128-row query tile (see `qr_clip_rel_tokens`).
@@ -122,6 +123,7 @@ def _rel_attention_kernel(
     E: tl.constexpr,
     PAGE: tl.constexpr,
     WINDOW: tl.constexpr,
+    DRAFT: tl.constexpr,
     MODE: tl.constexpr,
     USE_TD: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -149,9 +151,14 @@ def _rel_attention_kernel(
     row_valid = (rows < TOKENS * G) & (tok < q_len)
     head = kv_head * G + rows % G
     token = (q_start + tok).to(tl.int64)
-    pos = past + tok
-    pos_lo = past + first_tok
-    pos_hi = past + tl.minimum(first_tok + TOKENS, q_len) - 1
+    if DRAFT:
+        pos = tl.zeros([BLOCK_M], tl.int32) + seqlen_k - 1
+        pos_lo = seqlen_k - 1
+        pos_hi = seqlen_k - 1
+    else:
+        pos = past + tok
+        pos_lo = past + first_tok
+        pos_hi = past + tl.minimum(first_tok + TOKENS, q_len) - 1
     # Visible key blocks of the tile, split `split` taking every
     # `num_splits`-th of them.
     n_lo = 0
@@ -167,9 +174,10 @@ def _rel_attention_kernel(
         mask=row_valid[:, None],
         other=0.0,
     )
-    tile_end = tl.minimum((tok // _SHEAR_TILE + 1) * _SHEAR_TILE, q_len)
-    rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
-    rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
+    if not DRAFT:
+        tile_end = tl.minimum((tok // _SHEAR_TILE + 1) * _SHEAR_TILE, q_len)
+        rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
+        rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
 
     qk_scale = softmax_scale * LOG2E
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
@@ -214,9 +222,10 @@ def _rel_attention_kernel(
         visible = (dist >= 0) & key_valid[None, :]
         if WINDOW > 0:
             visible &= dist < WINDOW
-        in_extent = visible & (dist < E) & row_valid[:, None]
-        bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
-        s += bias.to(tl.float32) * LOG2E
+        if not DRAFT:
+            in_extent = visible & (dist < E) & row_valid[:, None]
+            bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
+            s += bias.to(tl.float32) * LOG2E
         s = tl.where(visible, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
@@ -265,14 +274,15 @@ def _rel_attention_kernel(
         )
     elif MODE == 1:
         cols = head[:, None] * D + offs_d[None, :]
-        gate = tl.load(
-            Gate + token[:, None] * stride_gate + cols,
-            mask=row_valid[:, None],
-            other=0.0,
-        )
-        sink = tl.load(Sink + token * stride_sink + head, mask=row_valid, other=0.0)
-        o = o * sigmoid(gate.to(tl.float32))
-        o = o * sigmoid(lse2 * 0.6931471805599453 - sink.to(tl.float32))[:, None]
+        if not DRAFT:
+            gate = tl.load(
+                Gate + token[:, None] * stride_gate + cols,
+                mask=row_valid[:, None],
+                other=0.0,
+            )
+            sink = tl.load(Sink + token * stride_sink + head, mask=row_valid, other=0.0)
+            o = o * sigmoid(gate.to(tl.float32))
+            o = o * sigmoid(lse2 * 0.6931471805599453 - sink.to(tl.float32))[:, None]
         tl.store(
             Out + token[:, None] * stride_out_t + cols,
             o.to(Out.dtype.element_ty),
@@ -345,7 +355,7 @@ def _tuned_kernel(tiles: tuple[tuple[int, int], ...]):
         configs=[
             triton.Config({"BLOCK_N": n}, num_warps=w, num_stages=2) for n, w in tiles
         ],
-        key=["G", "D", "PAGE", "WINDOW", "MODE", "USE_TD", "BLOCK_M"],
+        key=["G", "D", "PAGE", "WINDOW", "DRAFT", "MODE", "USE_TD", "BLOCK_M"],
         prune_configs_by={"early_config_prune": _prune_tiles},
     )(_rel_attention_kernel)
 
@@ -400,7 +410,7 @@ def rel_attention(
     value_cache: torch.Tensor,
     out: torch.Tensor,
     lse: torch.Tensor | None,
-    rel_logits: torch.Tensor,
+    rel_logits: torch.Tensor | None,
     gate: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
     *,
@@ -416,11 +426,13 @@ def rel_attention(
 ) -> None:
     """Launch `_rel_attention_kernel` over the requests of `cu_seqlens_q`.
 
-    `rel_logits` are the sheared `(T + 128, H, extent + 256)` relative
-    logits. `window` (keys up to a query's position, inclusive) is 0 for full
-    layers. `mode` selects the output: `MODE_OUT_LSE` writes the fp32 `out`
-    `(T, H, D)` and natural-log `lse` `(H, T)`; `MODE_GATED` the bf16
-    `(T, H * D)` `out`, gated by `gate` and `sinks` (a single split);
+    `rel_logits` (sheared, `(T + 128, H, extent + 256)`) is None for the
+    DSpark draft: plain block attention with all queries of a request at its
+    last position. `window` (keys up to a query's position, inclusive) is 0
+    for full layers. `mode` selects the output: `MODE_OUT_LSE` writes the
+    fp32 `out` `(T, H, D)` and natural-log `lse` `(H, T)`; `MODE_GATED` the
+    bf16 `(T, H * D)` `out` (gated by `gate` and `sinks` unless drafting; a
+    single split);
     `MODE_PARTIAL` the fp32 `out` `(S, T, H, D)` and log2 `lse`
     `(S, T, H)` partials. `use_td` overrides `VLLM_TRITON_USE_TD`
     (see `use_kv_descriptors`). The KV cache must be bfloat16.
@@ -432,13 +444,17 @@ def rel_attention(
     assert key_cache.stride() == value_cache.stride() and key_cache.stride(3) == 1
     assert q.stride(2) == 1
     assert mode != MODE_GATED or num_splits == 1
-    extent = rel_logits.shape[2] - 256
-    assert rel_logits.stride(1) == rel_logits.shape[2]
-    assert rel_logits.stride(2) == 1
-    if mode == MODE_GATED:
+    draft = rel_logits is None
+    extent = 0
+    if rel_logits is not None:
+        extent = rel_logits.shape[2] - 256
+        assert rel_logits.stride(1) == rel_logits.shape[2]
+        assert rel_logits.stride(2) == 1
+    if mode == MODE_GATED and not draft:
         assert gate is not None and sinks is not None
         assert gate.stride(1) == sinks.stride(1) == 1
     # Unused pointers keep the launches typed alike.
+    rel = q if rel_logits is None else rel_logits
     gate = q if gate is None else gate
     sinks = q if sinks is None else sinks
     if lse is None:
@@ -471,7 +487,7 @@ def rel_attention(
         q,
         key_cache,
         value_cache,
-        rel_logits,
+        rel,
         block_table,
         cache_seqlens,
         cu_seqlens_q,
@@ -487,7 +503,7 @@ def rel_attention(
         key_cache.stride(0),
         key_cache.stride(1),
         key_cache.stride(2),
-        rel_logits.stride(0),
+        rel.stride(0),
         block_table.stride(0),
         *out_strides,
         gate.stride(0),
@@ -498,6 +514,7 @@ def rel_attention(
         E=extent,
         PAGE=page,
         WINDOW=window,
+        DRAFT=draft,
         MODE=mode,
         USE_TD=use_td,
         BLOCK_M=block_m,
