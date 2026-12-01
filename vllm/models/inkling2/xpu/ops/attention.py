@@ -3,10 +3,10 @@
 """XPU copy of `vllm/models/inkling2/nvidia/ops/attention.py` (upstream
 `b7186d137a`): the gate/sink, log-scaling tau and split-KV decode parts.
 
-Adapted for XPU: the decode/verify launch runs `rel_attention`
-(`ops/rel_attention.py`) instead of the tcgen05 kernel, the small-batch
-partials combine is autotuned, and the FA4 prefill, the DSpark draft block
-attention and the PTX math are removed.
+Adapted for XPU: the decode/verify launch (and the DSpark draft block
+attention) runs `rel_attention` (`ops/rel_attention.py`) instead of the
+tcgen05 kernel, the small-batch partials combine is autotuned, and the FA4
+prefill and the PTX math are removed.
 """
 
 import functools
@@ -176,14 +176,16 @@ def _rel_decode_combine_kernel(
     NUM_SPLITS: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    GATED: tl.constexpr,
 ):
     """Merge the split partials, then apply the output gate and attention
-    sink."""
+    sink if `GATED`."""
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     offs_d = tl.program_id(2) * BLOCK_D + tl.arange(0, BLOCK_D)
-    gate = tl.load(Gate + row * stride_gate + head * D + offs_d).to(tl.float32)
-    sink = tl.load(Sink + row * stride_sink + head).to(tl.float32)
+    if GATED:
+        gate = tl.load(Gate + row * stride_gate + head * D + offs_d).to(tl.float32)
+        sink = tl.load(Sink + row * stride_sink + head).to(tl.float32)
     y_ptrs = Y + row * H * D + head * D + offs_d
     if row >= num_actual_tokens:
         tl.store(y_ptrs, tl.zeros([BLOCK_D], tl.float32))
@@ -202,9 +204,10 @@ def _rel_decode_combine_kernel(
     )
     # Requests without keys (padding) come out zero.
     o = tl.sum(o_s * (w / tl.where(w_sum == 0.0, 1.0, w_sum))[:, None], 0)
-    lse = (lg2(w_sum) + lse_max) * 0.6931471805599453
-    o = o * sigmoid(gate)
-    o = o * sigmoid(lse - sink)
+    if GATED:
+        lse = (lg2(w_sum) + lse_max) * 0.6931471805599453
+        o = o * sigmoid(gate)
+        o = o * sigmoid(lse - sink)
     tl.store(y_ptrs, o)
 
 
@@ -234,20 +237,97 @@ def rel_decode_attention(
     output gate and attention sink. Tokens from `num_actual_tokens` on are
     zeroed.
     """
-    num_tokens, num_heads, head_dim = q.shape
-    num_kv_heads = key_cache.shape[2]
-    group = num_heads // num_kv_heads
     extent_pad = rel_logits.shape[2]
     extent = extent_pad - 2 * _REL_BLOCK_N
-    assert rel_logits.shape[0] >= num_tokens and rel_logits.shape[1] == num_heads
+    assert rel_logits.shape[0] >= q.shape[0] and rel_logits.shape[1] == q.shape[1]
     assert rel_logits.stride(1) == extent_pad and rel_logits.stride(2) == 1
     assert extent % _REL_BLOCK_N == 0
     assert gate.stride(1) == sinks.stride(1) == 1
+    _decode_attention(
+        q,
+        key_cache,
+        value_cache,
+        out,
+        (rel_logits, gate, sinks),
+        block_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        max_query_len,
+        num_actual_tokens,
+        softmax_scale,
+        extent if is_local else 0,
+        num_splits,
+    )
+
+
+def block_decode_attention(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    block: int,
+    window: int,
+    num_splits: int,
+) -> None:
+    """Write the bf16 `(T, H * D)` attention of each `block`-token request
+    to `out`: every query sees the request's keys up to its last one, or the
+    last `window` of them if `window` (the DSpark draft block attention).
+
+    Runs `rel_attention` like `rel_decode_attention`, without the relative
+    logits, gate and sink.
+    """
+    _decode_attention(
+        q,
+        key_cache,
+        value_cache,
+        out,
+        None,
+        block_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        block,
+        q.shape[0],
+        q.shape[2] ** -0.5,
+        window,
+        num_splits,
+    )
+
+
+def _decode_attention(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    out: torch.Tensor,
+    rel_gate_sinks: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_query_len: int,
+    num_actual_tokens: int,
+    softmax_scale: float,
+    window: int,
+    num_splits: int,
+) -> None:
+    """Launch `rel_attention` (and the combine for several splits);
+    `rel_gate_sinks` None is the draft mode, `window` 0 a full layer."""
+    num_tokens, num_heads, head_dim = q.shape
+    num_kv_heads = key_cache.shape[2]
+    group = num_heads // num_kv_heads
+    draft = rel_gate_sinks is None
+    if rel_gate_sinks is None:
+        # Unused placeholders keep the launches typed alike.
+        rel_logits, gate, sinks = None, out, out
+    else:
+        rel_logits, gate, sinks = rel_gate_sinks
     assert max_query_len <= _VERIFY_BLOCK_M // group
     assert key_cache.stride() == value_cache.stride() and key_cache.stride(3) == 1
     assert q.stride(1) == head_dim and q.stride(2) == 1
     assert out.is_contiguous()
-    # A single split writes the gated output itself.
+    # A single split writes the (gated) output itself.
     fuse_gate = num_splits == 1
     o_part = q.new_empty(
         (0 if fuse_gate else num_splits, *q.shape), dtype=torch.float32
@@ -262,14 +342,14 @@ def rel_decode_attention(
         out if fuse_gate else o_part,
         None if fuse_gate else lse_part,
         rel_logits,
-        gate,
-        sinks,
+        None if draft else gate,
+        None if draft else sinks,
         block_table=block_table,
         cache_seqlens=cache_seqlens,
         cu_seqlens_q=cu_seqlens_q,
         max_query_len=max_query_len,
         softmax_scale=softmax_scale,
-        window=extent if is_local else 0,
+        window=window,
         num_splits=num_splits,
         mode=MODE_GATED if fuse_gate else MODE_PARTIAL,
     )
@@ -292,6 +372,7 @@ def rel_decode_attention(
         D=head_dim,
         NUM_SPLITS=num_splits,
         BLOCK_S=triton.next_power_of_2(num_splits),
+        GATED=not draft,
     )
     large = num_tokens * num_heads >= 512
     if use_kernel_autotune() and not large:
@@ -338,6 +419,6 @@ def _rel_decode_combine_kernel_tuned():
             else triton.Config({"BLOCK_D": b}, num_warps=w)
             for i, (b, w) in enumerate(_COMBINE_TILES)
         ],
-        key=["H", "D", "NUM_SPLITS"],
+        key=["H", "D", "NUM_SPLITS", "GATED"],
         prune_configs_by={"early_config_prune": _prune_combine_tiles},
     )(_rel_decode_combine_kernel)
