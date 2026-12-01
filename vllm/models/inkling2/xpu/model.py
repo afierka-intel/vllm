@@ -3,7 +3,7 @@
 """XPU copy of `vllm/models/inkling2/nvidia/model.py` (upstream `b7186d137a`).
 Adapted: text only (no vision tower; its checkpoint weights are skipped);
 plain TP all-reduces (no fused all-reduce workspace or sequence parallel); no
-SM12x LM-head GEMM; LoRA, image inputs and DSpark are rejected at init.
+SM12x LM-head GEMM; LoRA and image inputs are rejected at init.
 
 Decoder layers are tied together by block attention residuals: instead of a
 single residual stream, each sublayer input is a learned softmax mix over the
@@ -323,8 +323,7 @@ class Inkling2Model(nn.Module):
 def xpu_unsupported_features(vllm_config: VllmConfig) -> list[str]:
     """The requested features of an Inkling2 model that XPU does not run, so
     the model rejects them at init: image inputs (an image limit above 0),
-    LoRA, the DSpark draft, pipeline parallelism and a model dtype other
-    than BF16."""
+    LoRA, pipeline parallelism and a model dtype other than BF16."""
     unsupported = []
     model_dtype = vllm_config.model_config.dtype
     if model_dtype != torch.bfloat16:
@@ -336,17 +335,12 @@ def xpu_unsupported_features(vllm_config: VllmConfig) -> list[str]:
         unsupported.append(_IMAGE_INPUTS)
     if vllm_config.lora_config is not None:
         unsupported.append("LoRA")
-    spec = vllm_config.speculative_config
-    if spec is not None and spec.use_dspark():
-        unsupported.append("DSpark speculative decoding")
     return unsupported
 
 
 def _check_platform_support(vllm_config: VllmConfig) -> None:
-    """Fail at model init, not mid-forward, on `xpu_unsupported_features`.
-    This is the DSpark gate on XPU: it runs in the engine core when the
-    target model is built, whether the speculative method is given or
-    detected."""
+    """Fail at model init, not mid-forward, on `xpu_unsupported_features`
+    (in the engine core, when the target model is built)."""
     unsupported = xpu_unsupported_features(vllm_config)
     if unsupported:
         raise NotImplementedError(
@@ -530,16 +524,4 @@ class Inkling2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsEa
         return loaded
 
 
-class Inkling2DSparkModel(nn.Module):
-    """The DSpark draft architecture name on XPU, where the draft does not
-    run: building it fails. (The target model already rejects a DSpark
-    speculative config at its own init.)"""
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        raise NotImplementedError(
-            "Inkling2 on XPU does not support DSpark speculative decoding; "
-            "serve without --speculative-config"
-        )
-
-
-__all__ = ["Inkling2DSparkModel", "Inkling2ForConditionalGeneration"]
+__all__ = ["Inkling2ForConditionalGeneration"]

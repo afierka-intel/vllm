@@ -49,9 +49,11 @@ Inkling 2 models (`Inkling2ForConditionalGeneration`,
 `Inkling2LoopForConditionalGeneration`) run on XPU as text-only models with
 the checkpoints' NVFP4 or MXFP8 experts. Serve them with
 `--language-model-only` (or `--limit-mm-per-prompt '{"image": 0}'`) and a
-BF16 KV cache (the default `--kv-cache-dtype auto`). Image inputs, FP8 KV
-cache, LoRA, DSpark speculative decoding, pipeline parallelism and FP16
-weights (`--dtype float16`) are not supported on XPU. MXFP8 experts need
+BF16 KV cache (the default `--kv-cache-dtype auto`). DSpark speculative
+decoding runs with `--speculative-config '{"method": "dspark",
+"num_speculative_tokens": 7}'` (the checkpoint's block size minus one). Image
+inputs, FP8 KV cache, LoRA, pipeline parallelism and FP16 weights
+(`--dtype float16`) are not supported on XPU. MXFP8 experts need
 `vllm-xpu-kernels` 0.1.18 or later. The Triton kernels autotune
 each new shape class on first use, which delays the engine step that meets it
 by up to tens of seconds; the picks are stored in the Triton cache directory

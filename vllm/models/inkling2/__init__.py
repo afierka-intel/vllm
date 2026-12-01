@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2: platform-specific implementations live under `nvidia/` and
-`xpu/` (Intel GPUs, text only); configs, processing, quantization metadata
+`xpu/` (Intel GPUs); configs, processing, quantization metadata
 and the DSpark speculator are shared."""
 
 from importlib import import_module
@@ -19,10 +19,9 @@ _MODULES = {
     "Inkling2LoopForConditionalGeneration": "loop",
 }
 # The exports of the XPU package, listed on their own so that an export added
-# for another platform is not looked up under `xpu/`. XPU has no DSpark draft:
-# `xpu/model.py` names it and rejects it at init.
+# for another platform is not looked up under `xpu/`.
 _XPU_MODULES = {
-    "Inkling2DSparkModel": "model",
+    "Inkling2DSparkModel": "dspark",
     "Inkling2ForConditionalGeneration": "model",
     "Inkling2LoopForConditionalGeneration": "loop",
 }

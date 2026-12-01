@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 on XPU at model level: the platform dispatch and its import
-isolation, the features XPU rejects (image inputs, LoRA, DSpark, FP8 KV, BF16
+isolation, the features XPU rejects (image inputs, LoRA, FP8 KV, BF16
 experts), the loop controllers, and tiny random-weight engines of both
-architectures (TP=1, BF16 KV), with their routed-experts capture."""
+architectures (TP=1, BF16 KV), with their routed-experts capture and the
+DSpark draft."""
 
 import json
 import subprocess
@@ -33,6 +34,7 @@ pytestmark = requires_xpu
 
 _ISOLATION_PROBE = """
 import json, sys
+import vllm.models.inkling2.xpu.dspark
 import vllm.models.inkling2.xpu.loop
 import vllm.models.inkling2.xpu.model
 from vllm.models import inkling2
@@ -62,7 +64,7 @@ def test_xpu_dispatch_imports_no_cuda_package():
     line = next(x for x in result.stdout.splitlines() if x.startswith("PROBE="))
     probe = json.loads(line.removeprefix("PROBE="))
     assert probe["classes"] == {
-        "Inkling2DSparkModel": "vllm.models.inkling2.xpu.model",
+        "Inkling2DSparkModel": "vllm.models.inkling2.xpu.dspark",
         "Inkling2ForConditionalGeneration": "vllm.models.inkling2.xpu.model",
         "Inkling2LoopForConditionalGeneration": "vllm.models.inkling2.xpu.loop",
     }
@@ -152,14 +154,6 @@ def test_lora_is_rejected_at_config(tmp_path):
     model_config = _vllm_config(tmp_path).model_config
     with pytest.raises(ValueError, match="LoRA is not supported for Inkling2"):
         VllmConfig(model_config=model_config, lora_config=LoRAConfig(max_lora_rank=8))
-
-
-def test_dspark_draft_fails_to_build(tmp_path):
-    """The DSpark draft architecture is a stub on XPU that fails at init."""
-    from vllm.models.inkling2 import Inkling2DSparkModel
-
-    with pytest.raises(NotImplementedError, match="does not support DSpark"):
-        Inkling2DSparkModel(vllm_config=_vllm_config(tmp_path))
 
 
 def _build_model(config):
@@ -431,13 +425,56 @@ def test_graphs_match_eager(vllm_runner, tmp_path, config):
         torch.testing.assert_close(torch.tensor(g), torch.tensor(e), rtol=0, atol=1e-2)
 
 
-def test_dspark_is_rejected_at_engine_init(vllm_runner, tmp_path, capfd):
-    """A DSpark speculative config fails in the engine core when the target
-    model is built, with the gate's error (logged by the engine core)."""
-    kwargs = _engine_kwargs(
-        False, speculative_config={"method": "dspark", "num_speculative_tokens": 7}
+def _dspark_run(vllm_runner, model, prompts, draft_sample_method):
+    """Tokens of `prompts` (24 per prompt, greedy unless probabilistic
+    drafting) and the drafted / accepted token counts (0 / 0 without a
+    draft)."""
+    from tests.v1.e2e.spec_decode.utils import get_spec_decode_metric_value
+
+    spec = None
+    if draft_sample_method is not None:
+        spec = {
+            "method": "dspark",
+            "num_speculative_tokens": 7,
+            "draft_sample_method": draft_sample_method,
+        }
+    kwargs = _engine_kwargs(False, speculative_config=spec, disable_log_stats=False)
+    with vllm_runner(model, **kwargs) as vllm:
+        outputs = vllm.llm.generate(
+            [{"prompt_token_ids": p} for p in prompts],
+            SamplingParams(
+                max_tokens=24,
+                temperature=1.0 if draft_sample_method == "probabilistic" else 0,
+                ignore_eos=True,
+                detokenize=False,
+            ),
+        )
+        counts: list[float] = [0.0, 0.0]
+        if spec is not None:
+            metrics = vllm.llm.get_metrics()
+            counts = [
+                get_spec_decode_metric_value(metrics, f"vllm:spec_decode_num_{n}")
+                for n in ("draft_tokens", "accepted_tokens")
+            ]
+    return [list(o.outputs[0].token_ids) for o in outputs], counts
+
+
+@pytest.mark.parametrize("draft_sample_method", ["greedy", "probabilistic"])
+def test_tiny_model_dspark_generates(vllm_runner, tmp_path, draft_sample_method):
+    """The DSpark draft (dummy weights; target feature capture, draft KV and
+    graphs) drafts 7 tokens per step for a chunked 298-token prompt next to
+    a short one. Greedy drafting is lossless: the tokens equal the target's
+    own greedy decode. Probabilistic drafting caches the draft's bf16 logits
+    for rejection sampling."""
+    model = write_config(tmp_path, TINY_CONFIG)
+    prompts = [list(range(2, 300)), [5, 5, 5]]
+    tokens, (drafted, accepted) = _dspark_run(
+        vllm_runner, model, prompts, draft_sample_method
     )
-    with pytest.raises(RuntimeError, match="Engine core initialization failed"):
-        vllm_runner(write_config(tmp_path, TINY_CONFIG), **kwargs)
-    err = capfd.readouterr().err
-    assert "Inkling2 on XPU does not support DSpark speculative decoding" in err
+    assert drafted > 0 and 0 <= accepted <= drafted
+    for token_ids in tokens:
+        assert len(token_ids) == 24
+        assert all(0 <= t < 1000 for t in token_ids)
+    if draft_sample_method == "greedy":
+        raw, _ = _dspark_run(vllm_runner, model, prompts, None)
+        assert tokens == raw
