@@ -61,14 +61,21 @@ steps:
     # The first config of every autotuned launch, i.e. its fixed launch
     # config, without timing; test_autotune.py covers the tuned path.
     VLLM_TRITON_FORCE_FIRST_CONFIG: "1"
-  # The XPU package, the shared modules it imports and the model registry
-  # (its model-info cache); `nvidia/` is not imported on XPU.
+  # The XPU package, the shared modules it imports (the DSpark speculator,
+  # the FA varlen of the vision encoder) and the model registry (its
+  # model-info cache); `nvidia/` is not imported on XPU.
   source_file_dependencies:
   - vllm/models/inkling2/__init__.py
   - vllm/models/inkling2/configs.py
   - vllm/models/inkling2/processing.py
   - vllm/models/inkling2/quant_config.py
+  - vllm/models/inkling2/speculator.py
+  - vllm/models/inkling2/speculator_config.py
   - vllm/models/inkling2/xpu/
+  - vllm/v1/worker/gpu/spec_decode/dspark/
+  - vllm/v1/worker/gpu/sample/greedy_argmax.py
+  - vllm/v1/attention/backends/fa_utils.py
+  - vllm/_xpu_ops.py
   - vllm/triton_utils/
   - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
   - vllm/model_executor/layers/fused_moe/fused_moe.py
