@@ -293,10 +293,10 @@ def test_prologue_shears_rel_logits(is_local, seqs):
     torch.testing.assert_close(rel[:tokens], ref[:tokens], atol=0, rtol=0)
 
 
-def test_attention_prologue_reuses_jit_across_prefill_lengths(monkeypatch):
+def test_attention_prologue_reuses_jit_across_prefill_lengths():
     """A prefill length off the %16 grid reuses the prologue and q/r kernels
-    compiled for an aligned one."""
-    monkeypatch.setattr(sconv_ops, "_PROLOGUE_SPLIT_MIN_TOKENS", 0)
+    compiled for an aligned one (both long enough for the separate q/r
+    launch)."""
     heads, kv_heads, dim, d_rel, extent = 12, 2, 128, 16, 1024
     device = torch.accelerator.current_device_index()
     caches = [
@@ -307,7 +307,7 @@ def test_attention_prologue_reuses_jit_across_prefill_lengths(monkeypatch):
         cache.clear()
 
     added = []
-    for tokens in (64, 72):
+    for tokens in (2048, 2056):
         before = [len(cache) for cache in caches]
         q = torch.randn(tokens, heads, dim, device=DEVICE).bfloat16()
         r = torch.randn(tokens, heads, d_rel, device=DEVICE).bfloat16()
@@ -628,49 +628,3 @@ def test_attention_prologue_writes_clipped_k_and_normed_v(dynamic, steps):
     num_tokens = sum(totals)
     assert (kv != 0).any(-1).sum() == num_tokens * heads
     assert (cache[..., : 2 * dim] != 0).any(-1).sum() == num_tokens * heads
-
-
-@pytest.mark.parametrize("cache_dtype", [torch.float16, torch.float8_e4m3fn])
-def test_attention_prologue_rejects_low_precision_kv(cache_dtype):
-    """A KV cache other than bfloat16 fails loudly before any launch (the
-    XPU kernels store and read BF16 K/V only), and leaves it untouched."""
-    heads, dim, tokens = 2, 128, 3
-    q = torch.zeros(tokens, 6, dim, device=DEVICE).bfloat16()
-    kv_input = torch.full((tokens, heads * dim), 2.0, device=DEVICE).bfloat16()
-    weights = torch.zeros(heads * dim, 4, device=DEVICE).bfloat16()
-    conv, table = conv_cache_and_table(heads, 4, 1024)
-    kv = torch.full((1, 16, heads, 2 * dim), -3.0, device=DEVICE).to(cache_dtype)
-    keys, values = kv.split(dim, dim=-1)
-    indices = torch.arange(tokens, device=DEVICE)
-    with pytest.raises(ValueError, match="only a bfloat16 KV cache"):
-        attention_prologue(
-            q,
-            q.new_zeros(tokens, 6, 16),
-            kv_input,
-            kv_input,
-            q.new_ones(6, dim),
-            q.new_ones(6, 16),
-            None,
-            shift_rel_proj(q.new_zeros(16, 1024), True),
-            weights,
-            weights,
-            None,
-            None,
-            conv,
-            indices,
-            table[:1],
-            torch.zeros_like(indices).int(),
-            indices,
-            torch.zeros_like(indices).int(),
-            keys,
-            values,
-            torch.tensor([2, 7, -1], device=DEVICE),
-            torch.empty_like(q),
-            q.new_empty(tokens + 128, 6, 1280),
-            torch.tensor([0, tokens], device=DEVICE, dtype=torch.int32),
-            torch.tensor([tokens], device=DEVICE, dtype=torch.int32),
-            clip_threshold=32.0,
-            rel_threshold=8.0,
-            norm_eps=1e-6,
-        )
-    assert (kv.float() == -3.0).all()

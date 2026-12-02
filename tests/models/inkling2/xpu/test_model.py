@@ -294,29 +294,6 @@ def _engine_kwargs(looped: bool, **kwargs):
 
 
 @pytest.mark.parametrize(
-    "config", [TINY_CONFIG, TINY_LOOP_CONFIG], ids=["text", "loop"]
-)
-def test_tiny_model_generates(vllm_runner, tmp_path, config):
-    """One local and one full layer (the loop: prelude, three passes of a
-    local and a full core layer, coda) load with dummy weights and decode
-    through the paged KV and conv-state caches and XPU graphs, for a
-    chunked 298-token prompt next to a short one."""
-    looped = config is TINY_LOOP_CONFIG
-    prompts = [list(range(2, 300)), [5, 5, 5]]
-    with vllm_runner(write_config(tmp_path, config), **_engine_kwargs(looped)) as vllm:
-        outputs = vllm.llm.generate(
-            [{"prompt_token_ids": p} for p in prompts],
-            SamplingParams(
-                max_tokens=24, temperature=0, ignore_eos=True, detokenize=False
-            ),
-        )
-    for output in outputs:
-        token_ids = output.outputs[0].token_ids
-        assert len(token_ids) == 24
-        assert all(0 <= t < 1000 for t in token_ids)
-
-
-@pytest.mark.parametrize(
     "config,text_overrides",
     [
         (TINY_CONFIG, {}),

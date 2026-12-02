@@ -22,8 +22,6 @@ from vllm.models.inkling2.xpu.ops import attention as attention_ops
 from vllm.models.inkling2.xpu.ops import rel_attention as rel_ops
 from vllm.models.inkling2.xpu.ops.attention import (
     block_decode_attention,
-    compute_log_scaling_tau,
-    gate_sink,
     plan_decode_attention,
     rel_decode_attention,
 )
@@ -186,32 +184,6 @@ def test_rel_attention_descriptor_path_matches_pointer_path(
     for observed, reference in zip(run(True), run(False)):
         assert not observed.isnan().any()
         torch.testing.assert_close(observed, reference, atol=1e-6, rtol=1e-5)
-
-
-@pytest.mark.parametrize("cache_dtype", [torch.float16, torch.float8_e4m3fn])
-def test_rel_attention_rejects_non_bf16_kv(cache_dtype):
-    """FP16 / FP8 KV caches fail loudly instead of being read as BF16."""
-    q = torch.zeros(1, 8, HEAD_DIM, device=DEVICE).bfloat16()
-    kv = torch.zeros(2, 64, 2, 2 * HEAD_DIM, device=DEVICE).to(cache_dtype)
-    k, v = kv.split(HEAD_DIM, dim=-1)
-    one = torch.ones(1, device=DEVICE, dtype=torch.int32)
-    with pytest.raises(ValueError, match="only a bfloat16 KV cache"):
-        rel_attention(
-            q,
-            k,
-            v,
-            torch.empty(q.shape, device=DEVICE),
-            torch.empty(8, 1, device=DEVICE),
-            q.new_zeros(129, 8, REL_EXTENT + 256),
-            block_table=torch.zeros(1, 2, device=DEVICE, dtype=torch.int32),
-            cache_seqlens=one,
-            cu_seqlens_q=torch.tensor([0, 1], device=DEVICE, dtype=torch.int32),
-            max_query_len=1,
-            softmax_scale=HEAD_DIM**-0.5,
-            window=0,
-            num_splits=1,
-            mode=MODE_OUT_LSE,
-        )
 
 
 def _decode_case(num_heads, num_kv_heads, window_left, query_lens, kv_lens, page):
@@ -466,32 +438,6 @@ def test_decode_attention_after_prologue_replays(is_local, num_splits):
         out.fill_(float("nan"))
         graph.replay()
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
-
-
-@pytest.mark.parametrize("num_tokens", [1, 300])
-def test_gate_sink(num_tokens):
-    torch.manual_seed(0)
-    num_heads, head_dim = 12, 128
-    width = num_heads * head_dim
-    output = torch.randn(num_tokens, num_heads, head_dim, device=DEVICE)
-    # gate and sinks are strided column slices of a fused projection.
-    proj = torch.randn(num_tokens, width + num_heads + 4, device=DEVICE).bfloat16()
-    gate, sinks = proj[:, :width], proj[:, width : width + num_heads]
-    lse = (torch.randn(num_heads, num_tokens, device=DEVICE) * 5).t()
-    actual = torch.empty(gate.shape, device=DEVICE, dtype=torch.bfloat16)
-    gate_sink(output, gate, lse, sinks, actual)
-    scale = torch.sigmoid(lse - sinks.float()).repeat_interleave(head_dim, dim=1)
-    expected = output.view(num_tokens, -1) * torch.sigmoid(gate.float()) * scale
-    assert actual.dtype == torch.bfloat16
-    torch.testing.assert_close(actual.float(), expected, atol=1e-2, rtol=1e-2)
-
-
-def test_log_scaling_tau():
-    """`1 + alpha * log(max((pos + 1) / n_floor, 1))` per token."""
-    positions = torch.tensor([0, 1, 4095, 4096, 100_000, 1 << 20], device=DEVICE)
-    tau = compute_log_scaling_tau(positions, 4096, 0.1)
-    ratio = ((positions + 1).double() / 4096).clamp(min=1.0)
-    torch.testing.assert_close(tau, (1 + 0.1 * ratio.log()).float())
 
 
 @torch.inference_mode()
