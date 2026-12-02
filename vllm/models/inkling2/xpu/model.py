@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""XPU copy of `vllm/models/inkling2/nvidia/model.py` (upstream `b7186d137a`).
+"""XPU copy of `vllm/models/inkling2/nvidia/model.py` (upstream `b7186d137a`;
+the vision-encoder wiring and `compute_logits_local` from `203b1554d0`).
 Adapted: plain TP all-reduces (no fused all-reduce workspace or sequence
 parallel); no SM12x LM-head GEMM; the vision encoder runs eagerly (encoder
 CUDA graphs are CUDA-only); LoRA is rejected at init.

@@ -49,7 +49,7 @@ steps:
 
 - label: ":intel: (BMG) Inkling 2"
   key: inkling2-xpu
-  # Both commands together took 22-51 min cold (empty Triton cache) on one
+  # The commands together took 14-51 min cold (empty Triton cache) on one
   # B70 in our runs.
   timeout_in_minutes: 90
   device: intel_gpu_k8s
@@ -72,7 +72,10 @@ steps:
   - vllm/models/inkling2/speculator.py
   - vllm/models/inkling2/speculator_config.py
   - vllm/models/inkling2/xpu/
-  - vllm/v1/worker/gpu/spec_decode/dspark/
+  - vllm/v1/worker/gpu/spec_decode/
+  - vllm/v1/spec_decode/
+  - vllm/config/speculative.py
+  - vllm/multimodal/
   - vllm/v1/worker/gpu/sample/greedy_argmax.py
   - vllm/v1/attention/backends/fa_utils.py
   - vllm/_xpu_ops.py
@@ -90,12 +93,15 @@ steps:
   - vllm/platforms/xpu.py
   - requirements/xpu.txt
   - tests/models/inkling2/xpu/
+  - tests/models/test_registry.py
   commands:
     - cd tests
     - >-
       pytest -v -s
       models/inkling2/xpu
       --ignore=models/inkling2/xpu/test_autotune.py
+    # The per-platform model-info cache key of the registry.
+    - pytest -v -s models/test_registry.py::test_lazy_modelinfo_cache_file_is_per_platform
     # The tuned launches as served: timed picks, pruning and the tuning
     # done in the warmup before graph capture.
     - >-

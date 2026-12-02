@@ -3,7 +3,9 @@
 """XPU copy of `vllm/models/inkling2/nvidia/vision.py` (upstream `203b1554d0`).
 Adapted: plain `nn.Linear` projections (no SM12x K-group GEMM), and the
 attention is one `flash_attn_varlen_func` call of `fa_utils` (XPU:
-vllm-xpu-kernels FA2) with the CUDA launch's arguments.
+vllm-xpu-kernels FA2) with the CUDA launch's arguments except `fa_version`
+(XPU has one FA2 build); it runs eagerly because the encoder CUDA graphs are
+CUDA-only.
 
 Inkling2 vision encoder: a PE-Lang-style ViT with a 2x2 merge adapter.
 

@@ -35,10 +35,11 @@ def _rope_inv_freq(head_dim: int, device: torch.device) -> torch.Tensor:
 @triton.jit
 def _bf16(x):
     # Round to bf16 (nearest even) and back on the bits, which keeps Triton
-    # from folding the casts (and fusing across them). Finite inputs only.
+    # from folding the casts (and fusing across them). NaN passes through as
+    # in the CUDA `cvt.rn.bf16.f32` (the carry would turn some into -0.0).
     bits = x.to(tl.uint32, bitcast=True)
     bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
-    return bits.to(tl.float32, bitcast=True)
+    return tl.where(x != x, x, bits.to(tl.float32, bitcast=True))
 
 
 @triton.jit

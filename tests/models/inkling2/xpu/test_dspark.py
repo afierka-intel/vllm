@@ -11,7 +11,11 @@ import pytest
 import torch
 
 from tests.models.inkling2.xpu.utils import DEVICE, requires_xpu
-from vllm.models.inkling2.xpu.dspark import Inkling2MarkovHead, _RMSNorm
+from vllm.models.inkling2.xpu.dspark import (
+    Inkling2MarkovHead,
+    _RMSNorm,
+    check_draft_kv_cache_dtype,
+)
 from vllm.models.inkling2.xpu.ops import dspark as dspark_ops
 from vllm.models.inkling2.xpu.ops.dspark import (
     add_softcap,
@@ -267,3 +271,16 @@ def test_dspark_kernels_reuse_jit_across_batches():
         added.append([len(cache) - n for cache, n in zip(caches, before)])
 
     assert added == [[1] * 5, [0] * 5, [0] * 5, [0] * 5], added
+
+
+@pytest.mark.parametrize("dtype", [None, "auto", "bfloat16"])
+def test_draft_kv_cache_dtype_bf16_is_accepted(dtype):
+    check_draft_kv_cache_dtype(dtype)
+
+
+@pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3", "fp8_e5m2", "float16"])
+def test_draft_kv_cache_dtype_other_than_bf16_is_rejected(dtype):
+    """The draft attention is BF16 only, so another draft KV dtype fails at
+    init with a message, not mid-forward."""
+    with pytest.raises(NotImplementedError, match="draft KV cache in BF16"):
+        check_draft_kv_cache_dtype(dtype)

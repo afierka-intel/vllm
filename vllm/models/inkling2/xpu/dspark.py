@@ -404,6 +404,18 @@ class Inkling2DSparkDecoder(nn.Module):
         return all_reduce_add_rmsnorm(x, residual, self.norm)
 
 
+def check_draft_kv_cache_dtype(kv_cache_dtype: str | None) -> None:
+    """Fail at init on a draft KV cache dtype other than BF16: the draft's
+    relative attention on XPU reads and writes BF16 only. The shared
+    `Inkling2DSparkSpeculatorConfig` enforces the same today; this keeps the
+    XPU draft safe if that shared check is relaxed for other platforms."""
+    if kv_cache_dtype not in (None, "auto", "bfloat16"):
+        raise NotImplementedError(
+            f"Inkling2 DSpark on XPU keeps the draft KV cache in BF16; got "
+            f"kv_cache_dtype={kv_cache_dtype!r} (use 'auto')"
+        )
+
+
 class Inkling2DSparkModel(nn.Module):
     """DSpark draft for Inkling2; plugged in by `Inkling2DSparkSpeculator`."""
 
@@ -429,6 +441,7 @@ class Inkling2DSparkModel(nn.Module):
         assert vllm_config.speculative_config is not None
         config = vllm_config.speculative_config.draft_model_config.hf_config
         assert isinstance(config, Inkling2DSparkConfig)
+        check_draft_kv_cache_dtype(vllm_config.speculative_config.kv_cache_dtype)
         num_spec = vllm_config.speculative_config.num_speculative_tokens
         if num_spec != config.draft_block_size - 1:
             raise ValueError(

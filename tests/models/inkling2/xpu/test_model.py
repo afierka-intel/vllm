@@ -520,15 +520,18 @@ def _dspark_run(vllm_runner, model, prompts, draft_sample_method):
 def test_tiny_model_dspark_generates(vllm_runner, tmp_path, draft_sample_method):
     """The DSpark draft (dummy weights; target feature capture, draft KV and
     graphs) drafts 7 tokens per step for a chunked 298-token prompt next to
-    a short one. Greedy drafting is lossless: the tokens equal the target's
-    own greedy decode. Probabilistic drafting caches the draft's bf16 logits
-    for rejection sampling."""
+    a short one. With dummy weights the greedy draft never matches the
+    target, so greedy drafting checks the rejection path: the tokens equal
+    the target's own greedy decode. Probabilistic drafting at temperature 1
+    checks the acceptance path: drafted tokens are accepted."""
     model = write_config(tmp_path, TINY_CONFIG)
     prompts = [list(range(2, 300)), [5, 5, 5]]
     tokens, (drafted, accepted) = _dspark_run(
         vllm_runner, model, prompts, draft_sample_method
     )
     assert drafted > 0 and 0 <= accepted <= drafted
+    if draft_sample_method == "probabilistic":
+        assert accepted > 0
     for token_ids in tokens:
         assert len(token_ids) == 24
         assert all(0 <= t < 1000 for t in token_ids)
