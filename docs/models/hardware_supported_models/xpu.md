@@ -47,9 +47,12 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 
 Inkling 2 models (`Inkling2ForConditionalGeneration`,
 `Inkling2LoopForConditionalGeneration`) run on XPU with the checkpoints'
-NVFP4 or MXFP8 experts, image inputs (the vision encoder runs eagerly) and
-DSpark speculative decoding (`--speculative-config '{"method": "dspark",
-"num_speculative_tokens": 7}'`, the checkpoint's block size minus one). Serve
+NVFP4 or MXFP8 experts, image inputs (the vision encoder runs eagerly: the
+encoder CUDA graphs are CUDA-only) and DSpark speculative decoding
+(`--speculative-config '{"method": "dspark", "num_speculative_tokens": 7}'`,
+the checkpoint's block size minus one, with a BF16 draft KV cache). DSpark
+was validated on Inkling-2-Mini with text prompts; DSpark together with image
+inputs and DSpark on Inkling-2-Small have not been run on XPU yet. Serve
 them with a BF16 KV cache (the default `--kv-cache-dtype auto`). FP8 KV cache,
 LoRA, pipeline parallelism and FP16 weights (`--dtype float16`) are not
 supported on XPU. MXFP8 experts need

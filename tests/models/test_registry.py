@@ -280,24 +280,34 @@ def test_lazy_modelinfo_package_attempts_cache_load(monkeypatch):
 def test_lazy_modelinfo_cache_file_is_per_platform(monkeypatch):
     """`vllm.models.<name>` packages export a different class per platform
     (e.g. Inkling2 has LoRA on CUDA only), so hosts on different platforms
-    that share VLLM_CACHE_ROOT must not read each other's model info."""
-    from types import SimpleNamespace
-
+    that share VLLM_CACHE_ROOT must not read each other's model info. The
+    key is the platform's `device_name`, which also separates out-of-tree
+    platforms."""
     from vllm import platforms
-    from vllm.platforms.interface import PlatformEnum
+    from vllm.platforms.interface import Platform, PlatformEnum, UnspecifiedPlatform
+
+    def platform(enum: PlatformEnum, name: str) -> Platform:
+        attrs = {"_enum": enum, "device_name": name}
+        return type(f"{name}Platform", (Platform,), attrs)()
 
     model = _LazyRegisteredModel(
         module_name="vllm.models.inkling2",
         class_name="Inkling2ForConditionalGeneration",
     )
     names = []
-    for platform in (PlatformEnum.CUDA, PlatformEnum.ROCM, PlatformEnum.XPU):
-        monkeypatch.setattr(
-            platforms, "_current_platform", SimpleNamespace(_enum=platform)
-        )
+    for current in (
+        platform(PlatformEnum.CUDA, "cuda"),
+        platform(PlatformEnum.ROCM, "rocm"),
+        platform(PlatformEnum.XPU, "xpu"),
+        platform(PlatformEnum.OOT, "hpu"),
+        platform(PlatformEnum.OOT, "npu"),
+        UnspecifiedPlatform(),
+    ):
+        monkeypatch.setattr(platforms, "_current_platform", current)
         names.append(model._get_cache_filename())
 
-    assert len(set(names)) == 3, names
+    assert len(set(names)) == len(names), names
+    assert names[0] == "vllm-models-inkling2-Inkling2ForConditionalGeneration-cuda.json"
 
 
 # Runs in a fresh interpreter (see the test below) so that nothing imported by

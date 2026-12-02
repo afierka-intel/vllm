@@ -1119,8 +1119,9 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
 
         # The class a module exports can depend on the platform (the
         # hardware-isolated `vllm.models.<name>` packages), and hosts on
-        # different platforms can share one cache directory.
-        platform = current_platform._enum.name.lower()
+        # different platforms can share one cache directory. `device_name`
+        # also tells out-of-tree platforms apart.
+        platform = getattr(current_platform, "device_name", "") or "unspecified"
         cls_name = f"{self.module_name}-{self.class_name}-{platform}"
         return f"{cls_name.replace('.', '-')}.json"
 
