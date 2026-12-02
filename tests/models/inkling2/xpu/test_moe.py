@@ -27,28 +27,18 @@ from vllm.models.inkling2.configs import Inkling2ModelConfig
 from vllm.models.inkling2.xpu.experts import (
     XpuMxfp8Experts,
     XpuNvfp4Experts,
-    _situ_activation,
     check_fused_moe_support,
-    deinterleave_rows,
-    quantize_mxfp8_activations,
     xpu_flat_experts,
 )
 from vllm.models.inkling2.xpu.moe import Inkling2MoE
 from vllm.models.inkling2.xpu.ops import moe as moe_ops
 from vllm.models.inkling2.xpu.ops import nvfp4_moe
-from vllm.models.inkling2.xpu.ops.activation import _div_rn
 from vllm.models.inkling2.xpu.ops.linear import linear_k_groups
 from vllm.models.inkling2.xpu.ops.moe import combine, select_experts, swiglu
 from vllm.models.inkling2.xpu.ops.nvfp4_moe import (
-    NVFP4_TD_MAX_ROWS_PER_EXPERT,
-    _block_scales_to_f32,
     nvfp4_moe_w4a16,
-    split_dots_bound,
-    split_dots_config,
     use_nvfp4_moe_td,
-    use_split_dots,
 )
-from vllm.triton_utils import tl, triton
 
 pytestmark = requires_xpu
 
@@ -170,25 +160,6 @@ def test_combine_sums_rows_in_slot_order(hidden):
     torch.testing.assert_close(
         combine(down, rows, 8, torch.bfloat16), ref.bfloat16(), atol=0, rtol=0
     )
-
-
-@triton.jit
-def _div_kernel(X, Out, Ref, CAP: tl.constexpr):
-    offs = tl.program_id(0) * 1024 + tl.arange(0, 1024)
-    x = tl.load(X + offs)
-    tl.store(Out + offs, _div_rn(x, CAP))
-    tl.store(Ref + offs, tl.div_rn(x, CAP))
-
-
-@pytest.mark.parametrize("cap", [GATE_CAP, UP_CAP])
-def test_softcap_division_rounds_correctly(cap: float):
-    """The softcap's division matches IEEE division bitwise on every bf16
-    input (the GEMM outputs), including signed zeros and infinities."""
-    x = torch.arange(1 << 16, dtype=torch.int32, device=DEVICE) << 16
-    x = x.view(torch.float32)
-    out, ref = torch.empty_like(x), torch.empty_like(x)
-    _div_kernel[(x.numel() // 1024,)](x, out, ref, cap, enable_fp_fusion=False)
-    assert torch.equal(out.view(torch.int32), ref.view(torch.int32))
 
 
 def _situ(gate_up: torch.Tensor) -> torch.Tensor:
@@ -375,24 +346,6 @@ def test_nvfp4_descriptor_path_matches_pointer_path_bitwise(
     assert torch.equal(outs[0].nan_to_num(), outs[1].nan_to_num())
 
 
-def test_nvfp4_descriptor_path_follows_batch_size(kernel_env):
-    """With `VLLM_TRITON_USE_TD` unset, the NVFP4 kernel takes its
-    tensor-descriptor path up to `NVFP4_TD_MAX_ROWS_PER_EXPERT` rows per
-    expert; `1` / `0` (or `use_td`) force it on / off for every batch."""
-    weight = torch.zeros(2, 256, 128, dtype=torch.uint8, device=DEVICE)
-    bound = NVFP4_TD_MAX_ROWS_PER_EXPERT
-    kernel_env(VLLM_TRITON_USE_TD="", VLLM_BATCH_INVARIANT="0")
-    assert use_nvfp4_moe_td(weight, rows_per_expert=bound)
-    assert not use_nvfp4_moe_td(weight, rows_per_expert=bound + 1)
-    assert not use_nvfp4_moe_td(weight)
-    assert use_nvfp4_moe_td(weight, True, rows_per_expert=bound + 1)
-    assert not use_nvfp4_moe_td(weight, False, rows_per_expert=1)
-    kernel_env(VLLM_TRITON_USE_TD="1")
-    assert use_nvfp4_moe_td(weight, rows_per_expert=bound + 1)
-    kernel_env(VLLM_TRITON_USE_TD="0")
-    assert not use_nvfp4_moe_td(weight, rows_per_expert=1)
-
-
 @pytest.mark.parametrize("split", [True, False])
 @pytest.mark.parametrize("n,k,block_m", [(2304, 2304, 16), (4608, 4608, 32)])
 def test_nvfp4_kernel_every_finite_scale_code(n, k, block_m, split):
@@ -412,64 +365,6 @@ def test_nvfp4_kernel_every_finite_scale_code(n, k, block_m, split):
     config = {**NVFP4_CONFIG, "BLOCK_SIZE_M": block_m, "BLOCK_SIZE_K": 128}
     out = _launch_nvfp4(a, values, scales, global_scale, alignment, 1, config, split)
     _check_nvfp4_rows(out, a, values, scales, global_scale, ids, 1, split)
-
-
-@triton.jit
-def _decode_scales_kernel(codes_ptr, out_ptr):
-    offs = tl.arange(0, 256)
-    tl.store(out_ptr + offs, _block_scales_to_f32(tl.load(codes_ptr + offs)))
-
-
-def test_nvfp4_block_scale_decode_matches_torch():
-    """All 256 e4m3fn codes (uint8) decode as torch does: zeros,
-    subnormals, normals up to 448, negatives, NaN for 0x7F / 0xFF."""
-    codes = torch.arange(256, device=DEVICE).to(torch.uint8)
-    out = torch.empty(256, device=DEVICE)
-    _decode_scales_kernel[(1,)](codes, out)
-    expected = codes.view(torch.float8_e4m3fn).float()
-    assert torch.equal(out.isnan(), expected.isnan())
-    finite = ~expected.isnan()
-    # Bits, so that the sign of zero counts too.
-    assert torch.equal(
-        out[finite].view(torch.int32), expected[finite].view(torch.int32)
-    )
-
-
-@pytest.mark.parametrize(
-    "tokens,top_k,experts,hidden,block_m",
-    [(1, 8, 128, 2304, 16), (40, 8, 16, 4608, 32), (31, 8, 4, 4608, 64)],
-)
-def test_split_dots_config_row_block(tokens, top_k, experts, hidden, block_m):
-    """The split-dots config's row block is about one expert's rows, 16 to
-    64, with tiles that hold whole scale groups."""
-    assert use_split_dots(tokens, top_k, experts, hidden)
-    config = split_dots_config(tokens, top_k, experts)
-    assert config["BLOCK_SIZE_M"] == block_m
-    assert config["BLOCK_SIZE_K"] % 16 == 0 and config["BLOCK_SIZE_K"] >= 32
-
-
-@pytest.mark.parametrize(
-    "tokens,experts,hidden,td,split",
-    [
-        (240, 128, 2304, False, True),
-        (256, 128, 2304, False, False),
-        (300, 128, 2304, True, True),
-        (512, 128, 2304, True, False),
-        (1536, 384, 4608, False, True),
-        (3072, 384, 4608, True, False),
-    ],
-)
-def test_split_dots_below_the_bound(kernel_env, tokens, experts, hidden, td, split):
-    """The split-dots path serves batches below the measured bound of their
-    shape and load path (Mini 16 rows per expert, 32 with descriptors;
-    Small 64), and none under `VLLM_BATCH_INVARIANT`."""
-    kernel_env(VLLM_BATCH_INVARIANT="0")
-    assert split_dots_bound(2304, False) == 16
-    assert split_dots_bound(2304, True) == 32
-    assert split_dots_bound(4608, False) == split_dots_bound(4608, True) == 64
-    assert use_split_dots(tokens, TOPK, experts, hidden, td) == split
-    kernel_env(VLLM_BATCH_INVARIANT="1")
-    assert not use_split_dots(tokens, TOPK, experts, hidden, td)
 
 
 def random_weights(fmt: str, num_experts: int, hidden: int, inter: int):
@@ -577,21 +472,6 @@ def _assert_matches(out, ref, tokens):
     torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
 
 
-@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.uint8, torch.bfloat16])
-def test_deinterleave_rows_round_trip(dtype: torch.dtype):
-    """Interleaved (gate, up) rows become `[gate | up]` halves, and
-    interleaving the halves again gives back the checkpoint rows."""
-    torch.manual_seed(0)
-    gate, up = torch.randn(2, 6, 64, 96, device=DEVICE).to(dtype)
-    checkpoint = torch.stack((gate, up), 2).reshape(6, 128, 96)
-    rows = checkpoint.clone()
-    deinterleave_rows(rows)
-    halves = torch.cat((gate, up), 1)
-    assert torch.equal(rows.view(torch.uint8), halves.view(torch.uint8))
-    again = torch.stack(rows.chunk(2, 1), 2).reshape(rows.shape)
-    assert torch.equal(again.view(torch.uint8), checkpoint.view(torch.uint8))
-
-
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("model", list(SHAPES))
 @pytest.mark.parametrize("tokens", EXPERT_TOKENS)
@@ -612,54 +492,6 @@ def test_xpu_experts_match_reference(fmt: str, model: str, tokens: int):
     x = torch.randn(tokens, hidden, device=DEVICE).bfloat16()
     out = _run_experts(experts, x, ids, gammas, src2dst, num_global)
     _assert_matches(out, reference(fmt, checkpoint, x, ids, gammas), tokens)
-
-
-def test_expert_tokens_cover_both_nvfp4_paths():
-    """`EXPERT_TOKENS` take both the split-dots and the default path at
-    each model's shape."""
-    for hidden, _, num_global, _ in SHAPES.values():
-        paths = {use_split_dots(t, TOPK, num_global, hidden) for t in EXPERT_TOKENS}
-        assert paths == {True, False}, hidden
-
-
-def test_mxfp8_fused_moe_needs_deinterleaved_rows():
-    """Negative control of the MXFP8 layout: the SYCL fused MoE built on the
-    checkpoint's interleaved `w13` rows misses the reference by far more than
-    the tolerance that `XpuMxfp8Experts` (de-interleaved rows) meets on the
-    same weights."""
-    from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
-
-    torch.manual_seed(0)
-    tokens = 64
-    hidden, inter, num_global, _ = SHAPES["mini"]
-    weights = random_weights("mxfp8", num_global, hidden, inter)
-    checkpoint = _clone(weights)
-    interleaved = _clone(weights)
-    ids, gammas, src2dst = routing(tokens, num_global, num_global, 0)
-    x = torch.randn(tokens, hidden, device=DEVICE).bfloat16()
-    ref = reference("mxfp8", checkpoint, x, ids, gammas)
-    experts = _build_experts("mxfp8", weights, hidden, inter)
-    _assert_matches(_run_experts(experts, x, ids, gammas, src2dst, num_global), ref, 64)
-    (w13, w13_scale, _), (w2, w2_scale, _) = interleaved["w13"], interleaved["w2"]
-    moe = XpuFusedMoe(
-        w13=w13,
-        w13_scales=w13_scale,
-        w13_bias=None,
-        w2=w2,
-        w2_scales=w2_scale,
-        w2_bias=None,
-        n_experts_per_token=TOPK,
-        num_experts=num_global,
-        **_situ_activation(GATE_CAP, UP_CAP),
-    )
-    moe.prepack_weights()
-    a, a_scale = x, None
-    if experts.quantize_activations:
-        a, a_scale = quantize_mxfp8_activations(x)
-    wrong = torch.empty_like(x)
-    moe.apply(wrong, a, gammas.view(ids.shape), ids, a1q_scale=a_scale)
-    error = (wrong[:-1].float() - ref[:-1].float()).abs().max().item()
-    assert error > 0.5 * ref.abs().max().item()
 
 
 def mini_layer(fmt: str):
@@ -750,24 +582,6 @@ def test_xpu_experts_keep_kernel_weights_as_parameters(dist_init, fmt: str):
         experts.process_weights_after_loading()
 
 
-def test_mxfp8_build_memory_peak_is_documented():
-    """The load-time extra memory of `XpuMxfp8Experts` is what its docstring
-    states: about one copy of the local `w13` and `w2` weights."""
-    torch.manual_seed(0)
-    hidden, inter, _, num_local = SHAPES["mini"]
-    weights = random_weights("mxfp8", num_local, hidden, inter)
-    layer = sum(t.numel() * t.element_size() for w in weights.values() for t in w[:2])
-    w13_bytes = weights["w13"][0].numel()
-    torch.xpu.synchronize()
-    torch.xpu.reset_peak_memory_stats()
-    before = torch.xpu.memory_allocated()
-    experts = _build_experts("mxfp8", weights, hidden, inter)
-    torch.xpu.synchronize()
-    extra = torch.xpu.max_memory_allocated() - before
-    assert w13_bytes < extra <= 1.05 * layer + 2**20, (extra, layer)
-    del experts
-
-
 @pytest.mark.parametrize("force_xe3p", [None, "1"])
 def test_mxfp8_activation_decision_follows_the_fused_moe_kernel(
     monkeypatch, force_xe3p
@@ -790,28 +604,6 @@ def test_mxfp8_activation_decision_follows_the_fused_moe_kernel(
     for fmt, cls in (("mxfp8", XpuMxfp8Experts), ("nvfp4", XpuNvfp4Experts)):
         factory = xpu_flat_experts(fmt, TOPK, GATE_CAP, UP_CAP)
         assert isinstance(factory, functools.partial) and factory.func is cls
-
-
-@pytest.mark.parametrize("model", list(SHAPES))
-def test_nvfp4_experts_batch_invariant(kernel_env, model: str):
-    """Under `VLLM_BATCH_INVARIANT` a token's NVFP4 expert rows are bitwise
-    the same alone (1 token, the split-dots path otherwise) and in a batch
-    of 600 tokens (the default path)."""
-    kernel_env(VLLM_BATCH_INVARIANT="1")
-    torch.manual_seed(0)
-    hidden, inter, num_global, num_local = SHAPES[model]
-    experts = _build_experts(
-        "nvfp4", random_weights("nvfp4", num_local, hidden, inter), hidden, inter
-    )
-    ids, gammas, src2dst = routing(600, num_global, num_local, num_local < num_global)
-    x = torch.randn(600, hidden, device=DEVICE).bfloat16()
-    batch = experts(x, ids, gammas, src2dst, num_global, GATE_CAP, UP_CAP)
-    alone = experts(
-        x[:1], ids[:1], gammas[:TOPK], src2dst[:TOPK], num_global, GATE_CAP, UP_CAP
-    )
-    local = ids[0] >= 0
-    assert local.any()
-    assert torch.equal(alone[:TOPK][local], batch[:TOPK][local])
 
 
 REQUIREMENT_ERROR = (

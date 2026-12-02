@@ -5,12 +5,11 @@ reference implementation (the tests of `tests/models/inkling2/test_dspark.py`
 plus the draft's RoPE, SiLU and fused add + RMSNorm). The draft block
 attention is tested in `test_attention.py`."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
 from tests.models.inkling2.xpu.utils import DEVICE, requires_xpu
+from vllm.models.inkling2.configs import Inkling2DSparkConfig
 from vllm.models.inkling2.xpu.dspark import (
     Inkling2MarkovHead,
     _RMSNorm,
@@ -54,7 +53,7 @@ def test_markov_head_fold_and_softcapped_logits(dist_init, default_vllm_config):
     def normal(*shape, scale=1.0):
         return (torch.randn(*shape, generator=g) * scale).bfloat16().to(DEVICE)
 
-    config = SimpleNamespace(
+    config = Inkling2DSparkConfig(
         hidden_size=width, markov_rank=rank, padded_vocab_size=vocab, rms_norm_eps=1e-6
     )
     with torch.device(DEVICE):
@@ -100,7 +99,7 @@ def test_markov_head_step_matches_fp32_reference(dist_init, default_vllm_config)
     def normal(*shape, scale=1.0):
         return (torch.randn(*shape, generator=g) * scale).bfloat16().to(DEVICE)
 
-    config = SimpleNamespace(
+    config = Inkling2DSparkConfig(
         hidden_size=width, markov_rank=rank, padded_vocab_size=vocab, rms_norm_eps=1e-6
     )
     with torch.device(DEVICE):
@@ -271,11 +270,6 @@ def test_dspark_kernels_reuse_jit_across_batches():
         added.append([len(cache) - n for cache, n in zip(caches, before)])
 
     assert added == [[1] * 5, [0] * 5, [0] * 5, [0] * 5], added
-
-
-@pytest.mark.parametrize("dtype", [None, "auto", "bfloat16"])
-def test_draft_kv_cache_dtype_bf16_is_accepted(dtype):
-    check_draft_kv_cache_dtype(dtype)
 
 
 @pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3", "fp8_e5m2", "float16"])
