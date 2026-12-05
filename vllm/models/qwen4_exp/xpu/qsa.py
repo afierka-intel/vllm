@@ -38,7 +38,10 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import (
+    kv_cache_dtype_str_to_dtype,
+    nvfp4_kv_cache_full_dim,
+)
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImplBase,
@@ -59,6 +62,7 @@ from vllm.v1.kv_cache_interface import (
 from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
+from .ops.qsa_nvfp4 import qsa_store_nvfp4_cache
 from .qsa_indexer import QSAIndexer
 
 
@@ -173,12 +177,14 @@ class Qwen4ExpQSABackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     # fp8/fp8_e4m3: e4m3 bytes in a uint8 cache, written by reshape_and_cache
     # with the layer's per-tensor scales and dequantized on load inside the QSA
-    # Triton kernel.
+    # Triton kernel. nvfp4: packed E2M1 + E4M3 block scales in a uint8 cache,
+    # written by the QSA NVFP4 store and dequantized in the same kernel.
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
         "bfloat16",
         "fp8",
         "fp8_e4m3",
+        "nvfp4",
     ]
 
     # The owner writes K/V before calling the sparse attention implementation.
@@ -225,15 +231,21 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3"):
+        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16 or FP8-e4m3 main KV cache"
+                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
             )
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
+        self.is_nvfp4 = kv_cache_dtype == "nvfp4"
+        if self.is_nvfp4 and head_size != 256:
+            raise NotImplementedError("QSA NVFP4 requires head_dim=256")
+        self.cache_head_size = (
+            nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
+        )
 
     def do_kv_cache_update(
         self,
@@ -244,7 +256,13 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
         slot_mapping: torch.Tensor,
     ) -> None:
         """Scatter K/V using the same layout and scales as the fused writer."""
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(
+            self.cache_head_size, dim=-1
+        )
+        if self.is_nvfp4:
+            qsa_store_nvfp4_cache(key_cache, slot_mapping, key)
+            qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
+            return
         ops.reshape_and_cache_flash(
             key,
             value,
@@ -328,7 +346,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
     ) -> None:
         if query.shape[0] == 0:
             return
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(
+            self.cache_head_size, dim=-1
+        )
         k_scale = v_scale = None
         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
             key_cache = key_cache.view(torch.float8_e4m3fn)
@@ -340,9 +360,11 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
         if query.dtype != layer.q_dtype or key_cache.dtype not in (
             torch.bfloat16,
             torch.float8_e4m3fn,
+            torch.uint8,
         ):
             raise NotImplementedError(
-                "XPU Qwen4 QSA requires matching BF16 or FP8-e4m3 Q and K/V"
+                "XPU Qwen4 QSA requires matching BF16 or FP8-e4m3 Q and K/V, "
+                "or BF16 Q and NVFP4 K/V"
             )
 
         from .ops.qsa import qsa_sparse_paged_attention
@@ -387,9 +409,28 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
         if model_config.dtype != torch.bfloat16:
             raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
-        if cache_config.cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3"):
+        if cache_config.cache_dtype == "nvfp4":
+            architecture = model_config.architecture
+            speculative_config = vllm_config.speculative_config
+            if (
+                architecture == "Qwen4ExpMTP"
+                and speculative_config is not None
+                and speculative_config.target_model_config is not None
+            ):
+                architecture = speculative_config.target_model_config.architecture
+            if architecture != "Qwen4MoeForConditionalGeneration":
+                raise NotImplementedError(
+                    "QSA QAT NVFP4 KV cache requires Qwen4MoeForConditionalGeneration"
+                )
+        if cache_config.cache_dtype not in (
+            "auto",
+            "bfloat16",
+            "fp8",
+            "fp8_e4m3",
+            "nvfp4",
+        ):
             raise NotImplementedError(
-                "XPU Qwen4 QSA requires a BF16 or FP8-e4m3 KV cache"
+                "XPU Qwen4 QSA requires a BF16, FP8-e4m3 or NVFP4 KV cache"
             )
         if vllm_config.attention_config.hisparse_config is not None:
             raise NotImplementedError("XPU Qwen4 QSA does not support HiSparse")
@@ -462,13 +503,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, model_config
         )
-        # uint8 storage must hold e4m3 bytes (not, e.g., fp8_e5m2).
+        # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
         if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
             self.kv_cache_torch_dtype == torch.uint8
-            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
+            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16 or FP8-e4m3 (uint8) cache storage"
+                "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
             )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
@@ -490,7 +531,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
         )
-        # An FP8 cache takes FP8 Q with unit scale; BF16 keeps BF16 Q.
+        # An FP8 cache takes FP8 Q with unit scale; BF16 and NVFP4 keep BF16 Q.
         self.q_dtype = (
             torch.float8_e4m3fn
             if self.kv_cache_dtype in ("fp8", "fp8_e4m3")
@@ -555,6 +596,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             cache_role=SparseCacheRole.SPARSE,
             topk_buffer_width=self.indexer.output_width,
             is_index_group_leader=True,
+            # NVFP4 rows are packed data + scales per head: 2 * (D/2 + D/16) bytes.
+            state_content_bytes=(
+                2 * self.impl.cache_head_size if self.impl.is_nvfp4 else None
+            ),
         )
         return FullAttentionManager.layer_config(spec)
 
