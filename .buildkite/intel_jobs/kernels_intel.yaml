@@ -153,3 +153,36 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'pytest -v -s tests/kernels/mamba/test_ssu_dispatch.py'
+
+- label: ":intel: (BMG) Qwen4Exp XPU Kernel Tests"
+  key: qwen4-exp-xpu-kernel-tests
+  timeout_in_minutes: 15
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 24+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/models/qwen4_exp/__init__.py
+    - vllm/models/qwen4_exp/common/
+    - vllm/models/qwen4_exp/xpu/
+    - vllm/config/engram.py
+    - vllm/utils/torch_utils.py
+    - requirements/xpu.txt
+    - tests/models/qwen4_exp/test_hc_ops_xpu.py
+    - tests/models/qwen4_exp/test_ple.py
+    - tests/models/qwen4_exp/test_ple_xpu.py
+    - tests/models/qwen4_exp/test_qsa_xpu.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s
+      tests/models/qwen4_exp/test_hc_ops_xpu.py
+      tests/models/qwen4_exp/test_ple_xpu.py
+      tests/models/qwen4_exp/test_qsa_xpu.py'

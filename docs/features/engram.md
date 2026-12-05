@@ -25,7 +25,9 @@ Engram layers are declared by the checkpoint, not chosen at serve time:
 | `Qwen4MoeForConditionalGeneration` | `ple_layer_ids` | same as Qwen4Exp |
 
 Passing `--engram-config` for a model without n-gram embedding layers fails at
-startup, as does running on a non-CUDA-alike platform.
+startup. Engram runs on CUDA-alike platforms, and on XPU for
+`Qwen4MoeForConditionalGeneration` without `disk_offload`, `peer_group_size` or
+`dp_shared_memory`.
 
 ## How it works
 

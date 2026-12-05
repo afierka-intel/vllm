@@ -44,3 +44,31 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'pytest -v -s tests/models/language/pooling/test_auto_prefix_cache_support.py'
+
+- label: ":intel: (BMG) Qwen4 MoE XPU Model"
+  key: qwen4-moe-xpu-model
+  timeout_in_minutes: 15
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 24+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/__init__.py
+  - vllm/models/qwen4_exp/common/
+  - vllm/models/qwen4_exp/xpu/
+  - vllm/config/engram.py
+  - vllm/utils/torch_utils.py
+  - vllm/platforms/xpu.py
+  - requirements/xpu.txt
+  - tests/models/qwen4_exp/test_model_xpu.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s tests/models/qwen4_exp/test_model_xpu.py'
