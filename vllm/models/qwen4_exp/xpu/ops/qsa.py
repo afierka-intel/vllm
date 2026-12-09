@@ -657,12 +657,13 @@ def _compress_qsa_groups_kernel(
 
 # Launch config tuned on Arc Pro B60/B70 at Qwen4-35B-A3B shapes. Per cache
 # dtype: num_warps for BLOCK_M <= 4 and > 4, the target number of query rows
-# (rows x KV heads x BLOCK_M) times splits, and the max splits.
+# (rows x KV heads x BLOCK_M) times splits, the max splits, and the query rows
+# times splits the split floor keeps (None: a fixed floor of 8).
 _XPU_BLOCK_N = 8
 _XPU_LAUNCH = {
-    "bf16": (2, 2, 4096, 64),
-    "fp8": (2, 4, 4096, 64),
-    "nvfp4": (2, 4, 2048, 64),
+    "bf16": (2, 2, 4096, 64, 65536),
+    "fp8": (2, 4, 4096, 64, 65536),
+    "nvfp4": (2, 4, 2048, 64, None),
 }
 
 
@@ -683,13 +684,19 @@ def _select_config(
 ) -> tuple[int, int, int, int]:
     """Select (block_n, num_warps, num_tiles, num_splits) for the kernel.
 
-    num_splits is the power of two nearest target / (num_rows * num_kv_heads *
-    block_m), clamped to [8, max splits] and to the number of BLOCK_N tiles.
+    num_splits is the power of two nearest target / query rows (num_rows *
+    num_kv_heads * block_m), clamped to [floor, max splits] and to the number
+    of BLOCK_N tiles; floor is the power of two nearest floor rows / query
+    rows, clamped to [2, 8].
     """
-    warps_small_m, warps, target, max_splits = _XPU_LAUNCH[cache_kind]
-    splits = 2 ** round(math.log2(target / (num_rows * num_kv_heads * block_m)))
+    warps_small_m, warps, target, max_splits, floor_rows = _XPU_LAUNCH[cache_kind]
+    query_rows = num_rows * num_kv_heads * block_m
+    splits = 2 ** round(math.log2(target / query_rows))
+    floor = 8
+    if floor_rows is not None:
+        floor = min(max(2 ** round(math.log2(floor_rows / query_rows)), 2), 8)
     num_tiles = triton.cdiv(num_columns, _XPU_BLOCK_N)
-    num_splits = min(max(splits, 8), max_splits, num_tiles)
+    num_splits = min(max(splits, floor), max_splits, num_tiles)
     num_warps = warps if block_m > 4 else warps_small_m
     return _XPU_BLOCK_N, num_warps, num_tiles, num_splits
 
