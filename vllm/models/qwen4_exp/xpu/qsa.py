@@ -63,6 +63,7 @@ from vllm.v1.kv_cache_interface import (
 from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
+from .ops.qsa_indexer import qsa_selection_width
 from .ops.qsa_nvfp4 import qsa_store_nvfp4_cache
 from .qsa_indexer import QSAIndexer
 
@@ -133,14 +134,33 @@ class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
         return super().load_weights(remap_shards())
 
 
+@dataclass(frozen=True)
+class Qwen4ExpQSAPrefillRun:
+    """Consecutive prefill rows that take the same attention path.
+
+    Dense runs hold requests whose whole context QSA selects, so dense causal
+    attention over their pages is exact; they carry the FA2 varlen metadata.
+    """
+
+    rows: slice
+    dense: bool = False
+    cu_seqlens_q: torch.Tensor | None = None
+    seq_lens: torch.Tensor | None = None
+    block_table: torch.Tensor | None = None
+    max_query_len: int = 0
+    max_seq_len: int = 0
+
+
 @dataclass
 class Qwen4ExpQSAXPUMetadata(Qwen4ExpQSAMetadata):
     # Decode requests lead the batch.
     num_decode_tokens: int
+    prefill_runs: tuple[Qwen4ExpQSAPrefillRun, ...] = ()
 
 
 class Qwen4ExpQSAXPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
-    """Order decodes first for separate decode and prefill launches."""
+    """Order decodes first for separate decode and prefill launches, and split
+    prefills into dense and sparse runs."""
 
     def __init__(
         self,
@@ -151,6 +171,12 @@ class Qwen4ExpQSAXPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        config = vllm_config.model_config.hf_text_config
+        ratio = int(config.indexer_compress_ratio)
+        # Longest request whose every row selects all its complete groups.
+        self.dense_max_seq_len = qsa_selection_width(
+            int(config.indexer_budget) // ratio, ratio
+        )
 
     def build(
         self,
@@ -160,7 +186,7 @@ class Qwen4ExpQSAXPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
     ) -> Qwen4ExpQSAXPUMetadata:
         cm = common_attn_metadata
         # Exact under adaptive verification, which trims drafts only on device.
-        _, _, num_decode_tokens, _ = split_decodes_and_prefills(
+        num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
             cm, decode_threshold=self.reorder_batch_threshold or 1
         )
         return Qwen4ExpQSAXPUMetadata(
@@ -169,7 +195,51 @@ class Qwen4ExpQSAXPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
             block_table=cm.block_table_tensor,
             slot_mapping=cm.slot_mapping,
             num_decode_tokens=num_decode_tokens,
+            prefill_runs=self._prefill_runs(cm, num_decodes) if num_prefills else (),
         )
+
+    def _prefill_runs(
+        self, cm: CommonAttentionMetadata, num_decodes: int
+    ) -> tuple[Qwen4ExpQSAPrefillRun, ...]:
+        """Group prefill requests into consecutive dense and sparse runs, from
+        host data only (CPU seq lens are exact for prefill rows)."""
+        query_start = cm.query_start_loc_cpu
+        seq_lens = cm.seq_lens_cpu_upper_bound
+        sparse_tail = Qwen4ExpQSAPrefillRun(
+            slice(int(query_start[num_decodes]), cm.num_actual_tokens)
+        )
+        if seq_lens is None:
+            return (sparse_tail,)
+        dense = (seq_lens[num_decodes : cm.num_reqs] <= self.dense_max_seq_len).tolist()
+        runs = []
+        start = num_decodes
+        for end in range(num_decodes + 1, cm.num_reqs + 1):
+            if (
+                end < cm.num_reqs
+                and dense[end - num_decodes] == dense[start - num_decodes]
+            ):
+                continue
+            rows = slice(int(query_start[start]), int(query_start[end]))
+            if dense[start - num_decodes]:
+                query_lens = query_start[start + 1 : end + 1] - query_start[start:end]
+                cu_seqlens_q = cm.query_start_loc[start : end + 1]
+                runs.append(
+                    Qwen4ExpQSAPrefillRun(
+                        rows,
+                        dense=True,
+                        cu_seqlens_q=cu_seqlens_q - cu_seqlens_q[:1],
+                        seq_lens=cm.seq_lens[start:end],
+                        block_table=cm.block_table_tensor[start:end],
+                        max_query_len=int(query_lens.max()),
+                        max_seq_len=int(seq_lens[start:end].max()),
+                    )
+                )
+            else:
+                # The last sparse run also covers padding rows, as before.
+                stop = cm.num_actual_tokens if end == cm.num_reqs else rows.stop
+                runs.append(Qwen4ExpQSAPrefillRun(slice(rows.start, stop)))
+            start = end
+        return tuple(runs)
 
 
 class Qwen4ExpQSABackend(AttentionBackend):
@@ -247,6 +317,8 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
         self.cache_head_size = (
             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
         )
+        # Dense prefill runs use FA2, which reads an unquantized cache.
+        self.dense_prefill = not is_quantized_kv_cache(kv_cache_dtype)
 
     def do_kv_cache_update(
         self,
@@ -320,19 +392,56 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
         )
         if num_decode_tokens == num_tokens:
             return output
-        prefill_rows = slice(num_decode_tokens, num_tokens)
-        self.attend(
-            layer,
-            query[prefill_rows],
-            kv_cache,
-            block_indices[prefill_rows],
-            attn_metadata.block_table,
-            token_to_req[prefill_rows],
-            out[prefill_rows],
-            output_gate[prefill_rows],
-            positions=positions[prefill_rows],
-        )
+        prefill_runs = attn_metadata.prefill_runs
+        if not self.dense_prefill or not prefill_runs:
+            prefill_runs = (
+                Qwen4ExpQSAPrefillRun(slice(num_decode_tokens, num_tokens)),
+            )
+        for run in prefill_runs:
+            rows = run.rows
+            if run.dense:
+                self.attend_dense(
+                    query[rows], kv_cache, run, out[rows], output_gate[rows]
+                )
+                continue
+            self.attend(
+                layer,
+                query[rows],
+                kv_cache,
+                block_indices[rows],
+                attn_metadata.block_table,
+                token_to_req[rows],
+                out[rows],
+                output_gate[rows],
+                positions=positions[rows],
+            )
         return output
+
+    def attend_dense(
+        self,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        run: Qwen4ExpQSAPrefillRun,
+        output: torch.Tensor,
+        output_gate: torch.Tensor,
+    ) -> None:
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(
+            self.cache_head_size, dim=-1
+        )
+        from .ops.qsa import qsa_dense_causal_attention
+
+        qsa_dense_causal_attention(
+            query,
+            key_cache,
+            value_cache,
+            run.cu_seqlens_q,
+            run.seq_lens,
+            run.block_table,
+            run.max_query_len,
+            run.max_seq_len,
+            out=output,
+            output_gate=output_gate,
+        )
 
     def attend(
         self,
