@@ -411,3 +411,120 @@ def test_xpu_qsa_selection_masks_invisible_and_pads_short_rows(
     torch.testing.assert_close(
         actual.sort(dim=-1).values, expected.sort(dim=-1).values, rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize(("num_query_heads", "num_kv_heads"), [(8, 1), (16, 2)])
+def test_qsa_dense_causal_matches_full_selection(
+    num_query_heads: int, num_kv_heads: int
+) -> None:
+    """Dense FA2 equals QSA for requests whose rows select every complete
+    group, up to the longest such context (2051 tokens at budget 2048)."""
+    torch.manual_seed(3)
+    page_size = PAGES["bf16_tp1"]
+    # (query_len, seq_len): a full first chunk, a later chunk, the longest
+    # exact context and a short prompt.
+    requests = [(2048, 2048), (700, 1500), (37, 2051), (5, 5)]
+    pages_per_request = 2
+    kv_cache = torch.randn(
+        len(requests) * pages_per_request,
+        num_kv_heads,
+        page_size,
+        2 * _HEAD_DIM,
+        device=DEVICE,
+        dtype=torch.bfloat16,
+    )
+    k_cache, v_cache = kv_cache.transpose(1, 2).split(_HEAD_DIM, dim=-1)
+    block_table = (
+        torch.randperm(kv_cache.shape[0], device=DEVICE)
+        .reshape(len(requests), pages_per_request)
+        .to(torch.int32)
+    )
+    query_lens = torch.tensor([q for q, _ in requests])
+    seq_lens = torch.tensor([s for _, s in requests])
+    token_to_req = torch.repeat_interleave(torch.arange(len(requests)), query_lens)
+    starts = torch.cumsum(query_lens, 0) - query_lens
+    positions = (
+        torch.arange(int(query_lens.sum()))
+        - starts[token_to_req]
+        + (seq_lens - query_lens)[token_to_req]
+    )
+    visible = ((positions + 1) // _COMPRESS_RATIO).unsqueeze(1)
+    selection = torch.arange(_BLOCK_TOPK)
+    block_indices = torch.where(selection < visible, selection, -1)
+    q = torch.randn(
+        positions.numel(),
+        num_query_heads,
+        _HEAD_DIM,
+        device=DEVICE,
+        dtype=torch.bfloat16,
+    )
+    output_gate = torch.randn_like(q)
+
+    expected = torch.full_like(q, torch.nan)
+    qsa_ops.qsa_sparse_paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        block_indices.to(DEVICE, torch.int32),
+        block_table,
+        token_to_req.to(DEVICE, torch.int32),
+        out=expected,
+        output_gate=output_gate,
+        positions=positions.to(DEVICE),
+        compress_ratio=_COMPRESS_RATIO,
+    )
+    actual = torch.full_like(q, torch.nan)
+    cu_seqlens_q = torch.cat([torch.zeros(1, dtype=torch.long), query_lens.cumsum(0)])
+    qsa_ops.qsa_dense_causal_attention(
+        q,
+        k_cache,
+        v_cache,
+        cu_seqlens_q.to(DEVICE, torch.int32),
+        seq_lens.to(DEVICE, torch.int32),
+        block_table,
+        int(query_lens.max()),
+        int(seq_lens.max()),
+        out=actual,
+        output_gate=output_gate,
+    )
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+def test_qsa_prefill_runs_split_dense_and_sparse() -> None:
+    """Prefills group into consecutive dense/sparse runs; the last sparse run
+    keeps the padding rows."""
+    from types import SimpleNamespace
+
+    # Import through the model module: importing qsa first is circular.
+    from vllm.models.qwen4_exp.xpu import model  # noqa: F401
+    from vllm.models.qwen4_exp.xpu.qsa import Qwen4ExpQSAXPUMetadataBuilder
+
+    # Two decodes, then prefills: dense, dense, sparse, dense, sparse.
+    query_lens = [1, 1, 100, 50, 2048, 10, 300]
+    seq_lens = [900, 4000, 100, 2051, 4096, 20, 2052]
+    query_start = torch.tensor([0, *torch.tensor(query_lens).cumsum(0).tolist()])
+    cm = SimpleNamespace(
+        query_start_loc_cpu=query_start.to(torch.int32),
+        query_start_loc=query_start.to(DEVICE, torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor(seq_lens, dtype=torch.int32),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32, device=DEVICE),
+        block_table_tensor=torch.arange(7, dtype=torch.int32, device=DEVICE)[:, None],
+        num_reqs=len(query_lens),
+        num_actual_tokens=int(query_start[-1]) + 4,
+    )
+    builder = SimpleNamespace(dense_max_seq_len=2051)
+    runs = Qwen4ExpQSAXPUMetadataBuilder._prefill_runs(builder, cm, 2)
+
+    starts = query_start.tolist()
+    assert [(r.rows.start, r.rows.stop, r.dense) for r in runs] == [
+        (starts[2], starts[4], True),
+        (starts[4], starts[5], False),
+        (starts[5], starts[6], True),
+        (starts[6], cm.num_actual_tokens, False),
+    ]
+    first = runs[0]
+    assert first.cu_seqlens_q.tolist() == [0, 100, 150]
+    assert first.seq_lens.tolist() == [100, 2051]
+    assert first.block_table.flatten().tolist() == [2, 3]
+    assert (first.max_query_len, first.max_seq_len) == (100, 2051)
+    assert runs[2].cu_seqlens_q.tolist() == [0, 10]

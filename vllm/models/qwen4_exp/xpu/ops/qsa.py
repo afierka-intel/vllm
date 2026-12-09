@@ -836,6 +836,48 @@ def qsa_sparse_paged_attention(
     )
 
 
+def qsa_dense_causal_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    max_query_len: int,
+    max_seq_len: int,
+    *,
+    out: torch.Tensor,
+    output_gate: torch.Tensor,
+) -> torch.Tensor:
+    """Gated dense causal attention over paged BF16 K/V (SYCL FA2).
+
+    Equals `qsa_sparse_paged_attention` for requests whose rows select every
+    complete group (seq_len <= qsa_selection_width(block_topk, ratio)).
+    The output keeps the sparse path's rounding: BF16 attention, then the
+    sigmoid gate in FP32.
+    """
+    from vllm._xpu_ops import xpu_ops
+
+    assert q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16
+    xpu_ops.flash_attn_varlen_func(
+        q=q,
+        k=k_cache,
+        v=v_cache,
+        out=out,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max_query_len,
+        seqused_k=seq_lens,
+        max_seqlen_k=max_seq_len,
+        softmax_scale=q.shape[-1] ** -0.5,
+        causal=True,
+        block_table=block_table,
+        is_mix_batch=False,
+    )
+    gate = output_gate.view_as(out).float().sigmoid_()
+    out.copy_(gate.mul_(out))
+    return out
+
+
 def _qsa_sparse_paged_splitk(
     q: torch.Tensor,
     k_cache: torch.Tensor,
