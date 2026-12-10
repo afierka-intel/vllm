@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Connect loaded Qwen4Exp QSA modules to their kernel-owned warmup."""
 
+import importlib
 import sys
 from typing import TYPE_CHECKING
 
@@ -19,8 +20,11 @@ logger = init_logger(__name__)
 def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     """Warm every reachable QSA specialization: indexer decode-query-length
     profiles plus the sparse attention split-K/merge configs."""
-    qsa_module = sys.modules.get("vllm.models.qwen4_exp.nvidia.qsa_indexer")
-    attn_module = sys.modules.get("vllm.models.qwen4_exp.nvidia.qsa")
+    package = "vllm.models.qwen4_exp." + (
+        "xpu" if current_platform.is_xpu() else "nvidia"
+    )
+    qsa_module = sys.modules.get(f"{package}.qsa_indexer")
+    attn_module = sys.modules.get(f"{package}.qsa")
     if qsa_module is None or attn_module is None:
         return
     indexer = None
@@ -44,16 +48,12 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         )
         return runner.block_tables.input_block_tables[group_id]
 
-    from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
-        qsa_prefill_logits_width,
-        use_gvr2_topk,
-        warmup_gvr2_topk,
-        warmup_qsa_mqa_paged_decode,
-    )
+    indexer_ops = importlib.import_module(f"{package}.ops.qsa_indexer")
+    attention_ops = importlib.import_module(f"{package}.ops.qsa")
 
     k_cache = indexer.compressed_key_cache.kv_cache
     assert k_cache.numel()
-    profiles = warmup_qsa_mqa_paged_decode(
+    profiles = indexer_ops.warmup_qsa_mqa_paged_decode(
         k_cache,
         block_table_for(indexer.compressed_key_cache.prefix),
         num_heads=indexer.index_n_heads,
@@ -63,20 +63,23 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         max_num_batched_tokens=runner.max_num_tokens,
     )
     logger.info("Warmed up Qwen4Exp QSA decode kernels: %s.", profiles)
+    if current_platform.is_xpu():
+        _warmup_xpu_qsa_attention(attention_ops, owners, indexer, block_table_for)
+        return
 
     # Pre-compile gvr_2 so neither CUDA-graph capture nor serving compiles it.
     block_topk = indexer.block_topk
     decode_width = (
         block_table_for(indexer.compressed_key_cache.prefix).shape[1] * k_cache.shape[1]
     )
-    prefill_width = qsa_prefill_logits_width(
+    prefill_width = indexer_ops.qsa_prefill_logits_width(
         worker.vllm_config.model_config.max_model_len,
         indexer.compress_ratio,
         decode_width,
     )
     # prefill_width is float4-aligned, so this only checks platform and k.
-    if use_gvr2_topk(indexer.topk_backend, block_topk, prefill_width):
-        warmup_gvr2_topk(
+    if indexer_ops.use_gvr2_topk(indexer.topk_backend, block_topk, prefill_width):
+        indexer_ops.warmup_gvr2_topk(
             indexer.topk_backend,
             block_topk,
             decode_width=decode_width,
@@ -111,13 +114,9 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     if owner is None:
         return
 
-    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
-        warmup_qsa_sparse_paged_attention,
-    )
-
     kv_cache = owner.kv_cache
     assert kv_cache.numel()
-    attention_profiles = warmup_qsa_sparse_paged_attention(
+    attention_profiles = attention_ops.warmup_qsa_sparse_paged_attention(
         kv_cache,
         block_table_for(owner.layer_name),
         num_query_heads=owner.num_heads,
@@ -129,7 +128,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         attention_profiles,
     )
     if owner.index_group is not None:
-        hot_profiles = warmup_qsa_sparse_paged_attention(
+        hot_profiles = attention_ops.warmup_qsa_sparse_paged_attention(
             owner.impl.kv_view(owner.index_group.physical_kv_cache(0)),
             block_table_for(owner.layer_name),
             num_query_heads=owner.num_heads,
@@ -138,3 +137,19 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             physical_indices=True,
         )
         logger.info("Warmed up Qwen4Exp QSA HiSparse decode kernels: %s.", hot_profiles)
+
+
+def _warmup_xpu_qsa_attention(attention_ops, owners, indexer, block_table_for) -> None:
+    """XPU split-K/merge configs per cache kind (one Triton kernel covers the
+    BF16, FP8 and NVFP4 caches; XPU has no gvr_2 top-k or HiSparse path)."""
+    for is_nvfp4, owner in owners.items():
+        assert owner.kv_cache.numel()
+        profiles = attention_ops.warmup_qsa_sparse_paged_attention(
+            owner.kv_cache,
+            block_table_for(owner.layer_name),
+            num_query_heads=owner.num_heads,
+            block_topk=indexer.block_topk,
+            compress_ratio=indexer.compress_ratio,
+            is_nvfp4=is_nvfp4,
+        )
+        logger.info("Warmed up Qwen4Exp QSA sparse attention kernels: %s.", profiles)
