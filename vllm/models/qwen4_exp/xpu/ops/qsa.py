@@ -709,6 +709,7 @@ def qsa_sparse_paged_attention(
     positions: torch.Tensor | None = None,
     compress_ratio: int = 0,
     valid_counts: torch.Tensor | None = None,
+    prefill: bool = False,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged BF16, FP8-e4m3 or NVFP4 K/V caches.
 
@@ -729,6 +730,10 @@ def qsa_sparse_paged_attention(
     With `valid_counts`, `indices` instead holds
     `[rows, selection_width]` resolved physical rows of the supplied cache
     view, which split-K reads without the block table.
+
+    `prefill` marks rows whose requests have consecutive positions (prefill
+    chunks); BF16/FP8 block-ID prefill gathers per-tile block unions
+    (`qsa_union`).
     """
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
@@ -796,6 +801,24 @@ def qsa_sparse_paged_attention(
     if not q.shape[0]:
         return out
 
+    if prefill and valid_counts is None and not is_nvfp4:
+        from .qsa_union import qsa_sparse_paged_union
+
+        assert positions is not None
+        return qsa_sparse_paged_union(
+            q,
+            k_cache,
+            v_cache,
+            indices,
+            block_table,
+            token_to_req,
+            out,
+            output_gate_view,
+            softmax_scale,
+            output_scale,
+            positions=positions,
+            compress_ratio=compress_ratio,
+        )
     return _qsa_sparse_paged_splitk(
         q,
         k_cache,

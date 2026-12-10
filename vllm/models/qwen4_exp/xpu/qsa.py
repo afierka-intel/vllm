@@ -331,6 +331,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
             out[prefill_rows],
             output_gate[prefill_rows],
             positions=positions[prefill_rows],
+            prefill=True,
         )
         return output
 
@@ -345,6 +346,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
         output: torch.Tensor,
         output_gate: torch.Tensor,
         positions: torch.Tensor | None = None,
+        prefill: bool = False,
     ) -> None:
         if query.shape[0] == 0:
             return
@@ -384,6 +386,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
             output_gate=output_gate,
             positions=positions,
             compress_ratio=layer.indexer.compress_ratio,
+            prefill=prefill,
         )
 
 
