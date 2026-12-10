@@ -813,6 +813,17 @@ def qsa_sparse_paged_attention(
     )
 
 
+# vllm-xpu-kernels FA2 (<= 0.1.18) addresses paged K/V in whole K tiles (up to
+# 64 rows) and misreads pages whose stride in rows is not a multiple of it.
+_FA2_PAGE_STRIDE_ALIGN = 64
+
+
+def fa2_paged_kv_supported(k_cache: torch.Tensor) -> bool:
+    """Whether FA2 reads this paged K view correctly (page stride in rows)."""
+    rows, rem = divmod(k_cache.stride(0), k_cache.stride(1))
+    return rem == 0 and rows % _FA2_PAGE_STRIDE_ALIGN == 0
+
+
 def qsa_dense_causal_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,

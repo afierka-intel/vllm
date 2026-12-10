@@ -413,27 +413,32 @@ def test_xpu_qsa_selection_masks_invisible_and_pads_short_rows(
     )
 
 
+@pytest.mark.parametrize("page_stride_pad", [0, 8])
 @pytest.mark.parametrize(("num_query_heads", "num_kv_heads"), [(8, 1), (16, 2)])
 def test_qsa_dense_causal_matches_full_selection(
-    num_query_heads: int, num_kv_heads: int
+    num_query_heads: int, num_kv_heads: int, page_stride_pad: int
 ) -> None:
     """Dense FA2 equals QSA for requests whose rows select every complete
-    group, up to the longest such context (2051 tokens at budget 2048)."""
+    group, up to the longest such context (2051 tokens at budget 2048).
+    Padded pages (as in the hybrid KV cache) must be rejected by the guard."""
     torch.manual_seed(3)
     page_size = PAGES["bf16_tp1"]
     # (query_len, seq_len): a full first chunk, a later chunk, the longest
     # exact context and a short prompt.
     requests = [(2048, 2048), (700, 1500), (37, 2051), (5, 5)]
     pages_per_request = 2
+    num_pages = len(requests) * pages_per_request
+    page_stride = num_kv_heads * (page_size + page_stride_pad) * 2 * _HEAD_DIM
     kv_cache = torch.randn(
-        len(requests) * pages_per_request,
-        num_kv_heads,
-        page_size,
-        2 * _HEAD_DIM,
-        device=DEVICE,
-        dtype=torch.bfloat16,
+        num_pages * page_stride, device=DEVICE, dtype=torch.bfloat16
+    ).as_strided(
+        (num_pages, num_kv_heads, page_size, 2 * _HEAD_DIM),
+        (page_stride, (page_size + page_stride_pad) * 2 * _HEAD_DIM, 2 * _HEAD_DIM, 1),
     )
     k_cache, v_cache = kv_cache.transpose(1, 2).split(_HEAD_DIM, dim=-1)
+    if not qsa_ops.fa2_paged_kv_supported(k_cache):
+        assert page_stride_pad % 64
+        return
     block_table = (
         torch.randperm(kv_cache.shape[0], device=DEVICE)
         .reshape(len(requests), pages_per_request)

@@ -63,6 +63,7 @@ from vllm.v1.kv_cache_interface import (
 from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
+from .ops.qsa import fa2_paged_kv_supported
 from .ops.qsa_indexer import qsa_selection_width
 from .ops.qsa_nvfp4 import qsa_store_nvfp4_cache
 from .qsa_indexer import QSAIndexer
@@ -397,9 +398,10 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAXPUMetadata]):
             prefill_runs = (
                 Qwen4ExpQSAPrefillRun(slice(num_decode_tokens, num_tokens)),
             )
+        dense_ok = fa2_paged_kv_supported(kv_cache.transpose(1, 2))
         for run in prefill_runs:
             rows = run.rows
-            if run.dense:
+            if run.dense and dense_ok:
                 self.attend_dense(
                     query[rows], kv_cache, run, out[rows], output_gate[rows]
                 )
