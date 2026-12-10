@@ -22,6 +22,7 @@ steps:
     - >-
       pytest -v -s
       tests/models/qwen4_exp/test_model_xpu.py::test_xpu_dummy_prefill_decode_preserves_request_state
+      tests/models/qwen4_exp/test_qsa_prepare_xpu.py
       tests/models/qwen4_exp/test_qsa_xpu.py
       tests/models/qwen4_exp/test_ple_xpu.py
       tests/models/qwen4_exp/test_ple.py::test_fused_ngram_ids_correctness
