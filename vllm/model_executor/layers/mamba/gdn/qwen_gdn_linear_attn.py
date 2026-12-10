@@ -1753,7 +1753,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 2: Core Attention
         # ============================================================
-        core_attn_out = torch.zeros(
+        # Both backends write every actual token row, as on CUDA.
+        core_attn_out = torch.empty(
             (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
             dtype=hidden_states.dtype,
             device=hidden_states.device,
