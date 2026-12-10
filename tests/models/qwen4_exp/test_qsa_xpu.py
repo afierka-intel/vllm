@@ -175,11 +175,13 @@ def _attention_metadata(
         pytest.param(1, 16, 2, PAGES["bf16_tp1"], 2, "bf16", id="cap_tp1_r1"),
         pytest.param(16, 8, 1, PAGES["bf16_tp2"], 3, "bf16", id="mid_tp2_r16"),
         pytest.param(128, 4, 1, PAGES["bf16_tp4"], 5, "bf16", id="floor_tp4_r128"),
-        # A long prefill chunk at the split floor.
-        pytest.param(2048, 16, 2, PAGES["bf16_tp1"], 2, "bf16", id="floor_tp1_r2048"),
+        # Long prefill chunks at the lower split floors (4 and 2 splits).
+        pytest.param(2048, 8, 1, PAGES["bf16_tp2"], 2, "bf16", id="floor4_tp2_r2048"),
+        pytest.param(2048, 16, 2, PAGES["bf16_tp1"], 2, "bf16", id="floor2_tp1_r2048"),
         pytest.param(1, 16, 2, PAGES["fp8_tp1"], 2, "fp8", id="cap_tp1_r1_fp8"),
         pytest.param(128, 4, 1, PAGES["fp8_tp4"], 5, "fp8", id="floor_tp4_r128_fp8"),
         pytest.param(1, 4, 1, PAGES["fp8_tp4"], 2, "fp8", id="cap_tp4_r1_fp8"),
+        pytest.param(2048, 16, 2, PAGES["fp8_tp1"], 2, "fp8", id="floor2_tp1_r2k_fp8"),
         # Large-magnitude Q (|Q| ~ 19, like RMS-normalized Q) and a few
         # dominant keys (peaky softmax).
         pytest.param(32, 4, 1, PAGES["fp8_tp4"], 5, "fp8_hard", id="mid_tp4_r32_fp8"),
