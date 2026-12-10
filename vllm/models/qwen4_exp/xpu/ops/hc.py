@@ -199,6 +199,125 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
     return out
 
 
+# Split-K down+inject GEMM with the SiLU epilogue, copied from nvidia/ops/hc.py;
+# launch config tuned on Arc Pro B70 at the Qwen4-35B-A3B shapes (hidden 2048,
+# rank 256, 4 streams). oneDNN is faster from 32 tokens on.
+HC_DOWN_MAX_M = 16
+
+
+def _hc_down_config(num_tokens: int, n: int, k: int) -> tuple[int, ...]:
+    """(SPLIT_K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages)."""
+    block_m = min(max(triton.next_power_of_2(num_tokens), 8), 32)
+    block_n, block_k = 32, 64
+    rows = triton.cdiv(n, block_n) * triton.cdiv(num_tokens, block_m) * block_m
+    split_k = 1
+    while rows * split_k < 4096 and split_k < 32 and k % (2 * split_k * block_k) == 0:
+        split_k *= 2
+    return split_k, block_m, block_n, block_k, 2 if num_tokens <= 16 else 4, 3
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _hc_down_partial_kernel(
+    x_ptr,
+    w_ptr,
+    ws_ptr,
+    num_tokens,
+    stride_x,
+    K: tl.constexpr,
+    K_SPLIT: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+) -> None:
+    offs_m = tl.program_id(2) * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    pid_k = tl.program_id(1)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for k in range(pid_k * K_SPLIT, (pid_k + 1) * K_SPLIT, BLOCK_K):
+        a = tl.load(
+            x_ptr + offs_m[:, None] * stride_x + (k + offs_k)[None, :],
+            mask=offs_m[:, None] < num_tokens,
+            other=0.0,
+        )
+        b = tl.load(
+            w_ptr + offs_n[:, None] * K + (k + offs_k)[None, :],
+            mask=offs_n[:, None] < N,
+            other=0.0,
+        )
+        acc = tl.dot(a, tl.trans(b), acc)
+    ws = ws_ptr + (pid_k * num_tokens + offs_m[:, None]) * N + offs_n[None, :]
+    tl.store(ws, acc, mask=(offs_m[:, None] < num_tokens) & (offs_n[None, :] < N))
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _hc_down_silu_epilogue_kernel(
+    ws_ptr,
+    lowrank_ptr,
+    inj_ptr,
+    num_tokens,
+    N: tl.constexpr,
+    RANK: tl.constexpr,
+    HC: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    offs = tl.arange(0, triton.next_power_of_2(N))
+    acc = tl.zeros(offs.shape, tl.float32)
+    for s in tl.static_range(SPLIT_K):
+        acc += tl.load(ws_ptr + (s * num_tokens + row) * N + offs, offs < N, 0.0)
+    v = acc.to(lowrank_ptr.dtype.element_ty)
+    x = v.to(tl.float32) / HC
+    tl.store(lowrank_ptr + row * RANK + offs, x * tl.sigmoid(x), offs < RANK)
+    tl.store(inj_ptr + row * HC + offs - RANK, v, (offs >= RANK) & (offs < N))
+
+
+def hc_down_silu_triton(
+    xn: torch.Tensor, w_down: torch.Tensor, rank: int, hc_count: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split-K down+inject GEMM + SiLU for small M (the caller caps M per K).
+
+    Same outputs as the Linear module + hc_silu (SiLU of the bf16-rounded
+    accumulator) up to fp32 summation order. Pad rows of `w_down` are skipped.
+    """
+    num_tokens, K = xn.shape
+    n = rank + hc_count
+    split_k, block_m, block_n, block_k, warps, stages = _hc_down_config(
+        num_tokens, n, K
+    )
+    ws = xn.new_empty(split_k, num_tokens, n, dtype=torch.float32)
+    lowrank = xn.new_empty(num_tokens, rank)
+    injection = xn.new_empty(num_tokens, hc_count)
+    grid = (triton.cdiv(n, block_n), split_k, triton.cdiv(num_tokens, block_m))
+    _hc_down_partial_kernel[grid](
+        xn,
+        w_down,
+        ws,
+        num_tokens,
+        xn.stride(0),
+        K=K,
+        K_SPLIT=K // split_k,
+        N=n,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    _hc_down_silu_epilogue_kernel[(num_tokens,)](
+        ws,
+        lowrank,
+        injection,
+        num_tokens,
+        N=n,
+        RANK=rank,
+        HC=hc_count,
+        SPLIT_K=split_k,
+    )
+    return lowrank, injection
+
+
 @triton.jit
 def _hc_combine_kernel(
     block_ptr,

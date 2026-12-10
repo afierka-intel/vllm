@@ -25,6 +25,7 @@ Typical usage inside a transformer decoder layer::
 import torch
 from torch import nn
 
+import vllm.envs as envs
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -36,11 +37,13 @@ from ..common.hyperconnection import (
     HyperConnectionConfig,
 )
 from .ops.hc import (
+    HC_DOWN_MAX_M,
     BlockOutput,
     GatedSharedMoEOutput,
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
+    hc_down_silu_triton,
     hc_gate_mix,
     hc_silu,
 )
@@ -125,6 +128,14 @@ class GatedResidual(nn.Module):
             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
             return_bias=False,
         )
+        batch_invariant = envs.VLLM_BATCH_INVARIANT
+        self._use_hc_down_silu_triton = (
+            use_combine
+            and not batch_invariant
+            and self.input_mix_weight_down_block_inject.weight.dtype
+            in (torch.bfloat16, torch.float16)
+            and self.hyper_hidden_size % 64 == 0  # BLOCK_K
+        )
 
     def _down_and_inject(
         self, xn: torch.Tensor
@@ -133,6 +144,20 @@ class GatedResidual(nn.Module):
         if not self.use_combine:
             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
 
+        # LoRA wraps the modules after __init__; its delta must not be skipped.
+        if (
+            self._use_hc_down_silu_triton
+            and 1 <= xn.shape[0] <= HC_DOWN_MAX_M
+            and isinstance(
+                self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+            )
+        ):
+            return hc_down_silu_triton(
+                xn,
+                self.input_mix_weight_down_block_inject.weight,
+                self.hc_lowrank,
+                self.hc_count,
+            )
         down_and_injection = self.input_mix_weight_down_block_inject(xn)
         split_sizes = [self.hc_lowrank, self.hc_count, self.pad_size]
         lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
