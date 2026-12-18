@@ -787,12 +787,6 @@ def _qsa_sparse_paged_gqa_splitk_lane_kernel(
 
 
 @triton.jit
-def _e4m3_pat(u8):
-    x = u8.to(tl.int16)
-    return (((x & 0x7F) << 7) | ((x & 0x80) << 8)).to(tl.float16, bitcast=True)
-
-
-@triton.jit
 def _e4m3_pat_sx(u8):
     # sign-extend the byte: bits 15..8 hold copies of the sign; (x << 7) & 0xBF80 keeps
     # sign at bit 15, e/m at 13..7
@@ -1371,14 +1365,6 @@ def _e4m3_scale_f32(u8):
     bits = ((x & 0x7F) << 20) | ((x & 0x80) << 24)
     value = bits.to(tl.float32, bitcast=True) * 1.329227995784916e36
     return tl.where((x & 0x7F) == 0x7F, float("nan"), value)
-
-
-@triton.jit
-def _e2m1_fac_bf16(code, factor):
-    """E2M1 code times a per-lane factor (= E4M3 scale * 2^110, folds the 2^126 exponent
-    fix) -> bf16 = value * scale * 2^-16."""
-    bits = ((code & 7) << 22) | ((code & 8) << 28)
-    return (bits.to(tl.float32, bitcast=True) * factor).to(tl.bfloat16)
 
 
 @triton.jit
@@ -2228,7 +2214,7 @@ def _qsa_sparse_paged_splitk(
     use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
     kernel = _qsa_sparse_paged_gqa_splitk_kernel
-    extra = {}
+    extra: dict[str, int | str] = {}
     if lane_path:
         if k_cache.dtype == torch.uint8:
             kernel = _qsa_sparse_paged_gqa_splitk_lane_nvfp4_kernel
@@ -2237,10 +2223,8 @@ def _qsa_sparse_paged_splitk(
         else:
             kernel = _qsa_sparse_paged_gqa_splitk_lane_kernel
         partial_grid = (q.shape[0], k_cache.shape[2] * hd_split, num_splits)
-        extra = dict(HD_SPLIT=hd_split)
-        extra["grf_mode"] = (
-            "256"  # the lane kernels are 1-warp, large-GRF builds (128 GRF was slower)
-        )
+        # The lane kernels are 1-warp, large-GRF builds (128 GRF was slower).
+        extra = {"HD_SPLIT": hd_split, "grf_mode": "256"}
     else:
         extra = _xpu_grf_kwargs(is_nvfp4, q.shape[0])
     kernel[partial_grid](
