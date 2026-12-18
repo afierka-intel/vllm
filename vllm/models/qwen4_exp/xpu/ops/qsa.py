@@ -2600,7 +2600,9 @@ def qsa_store_cache_rows(
         PAGE_SIZE=cache.shape[1],
         WIDTH=cache.shape[3],
         BLOCK_D=triton.next_power_of_2(cache.shape[3]),
-        num_warps=4,
+        # 1 row per program, <= 256 elements: 1 warp is 2x faster than 4 (Arc Pro B60,
+        # bit-identical)
+        num_warps=1,
     )
 
 

@@ -90,7 +90,11 @@ def qsa_store_nvfp4_cache(
         cache.shape[0],
         PAGE_SIZE=cache.shape[1],
         HEAD_DIM=rows.shape[2],
-        num_warps=4,
+        # 1 row x head per program: the per-16 group max/quantize/pack needs cross-warp
+        # SLM traffic at >1 warp.
+        # Arc Pro B60: 33.5 us (4 warps) -> 6.7 us (1 warp) for 2048 rows, bit-identical
+        # output.
+        num_warps=1,
     )
 
 
