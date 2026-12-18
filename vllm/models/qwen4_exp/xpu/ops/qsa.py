@@ -2351,11 +2351,41 @@ def warmup_qsa_sparse_paged_attention(
     group_size = num_query_heads // num_kv_heads
     block_m = triton.next_power_of_2(group_size)
 
-    # Every config the dispatch can pick for this group size.
+    # Every config the dispatch can pick for this group size.  The lane kernels serve
+    # every row count from
+    # `lane_min_rows` up (see _use_lane_kernel); the shipped kernel serves the rest, and
+    # everything when the lane
+    # path does not apply (other head sizes, groups above 8, misaligned fp8 caches).
+    lane_min_rows = None
+    if head_dim == 256 and group_size <= 8:
+        if cache_dtype == torch.bfloat16:
+            lane_min_rows = 1
+        elif (
+            cache_dtype == torch.float8_e4m3fn
+            and _LANE_FP8
+            and _fp8_lane_aligned(key_cache)
+        ):
+            lane_min_rows = _LANE_FP8_MIN_ROWS
+        elif cache_dtype == torch.uint8 and _LANE_NVFP4:
+            lane_min_rows = _LANE_NVFP4_MIN_ROWS
+    shipped_rows = range(1, 8193) if lane_min_rows is None else range(1, lane_min_rows)
     profiles = {
-        _select_config(num_rows, num_kv_heads, block_m, selection_width, cache_kind)
-        for num_rows in range(1, 8193)
+        (
+            _select_config(
+                num_rows, num_kv_heads, block_m, selection_width, cache_kind
+            ),
+            tuple(sorted(_xpu_grf_kwargs(is_nvfp4, num_rows).items())),
+        )
+        for num_rows in shipped_rows
     }
+    lane_profiles = (
+        set()
+        if lane_min_rows is None
+        else {
+            _lane_config(num_rows, num_kv_heads, selection_width)
+            for num_rows in range(lane_min_rows, 8193)
+        }
+    )
 
     # Preserve stride specialization. Batch and cache-pool sizes are runtime
     # bounds, so do_not_specialize lets warmup cover their different values.
@@ -2399,7 +2429,18 @@ def warmup_qsa_sparse_paged_attention(
     num_cache_blocks = kv_cache.shape[0]
 
     warmed: list[tuple[int | str, ...]] = []
-    for block_n, warps, num_tiles, num_splits in sorted(profiles):
+
+    def warm_one(
+        kernel,
+        block_n,
+        warps,
+        num_tiles,
+        num_splits,
+        kernel_block_m,
+        kernel_heads,
+        merge_warps,
+        extra,
+    ):
         if num_splits == 1:
             partial_output_ptr = output_ptr
             partial_lse_ptr = output_ptr
@@ -2412,7 +2453,7 @@ def warmup_qsa_sparse_paged_attention(
                 torch.float32, shape=(num_splits, num_rows, num_query_heads)
             )
         use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
-        _qsa_sparse_paged_gqa_splitk_kernel.warmup(
+        kernel.warmup(
             q_ptr,
             k_cache_ptr,
             v_cache_ptr,
@@ -2454,17 +2495,18 @@ def warmup_qsa_sparse_paged_attention(
             NUM_QUERY_HEADS=num_query_heads,
             NUM_SPLITS=num_splits,
             NUM_TILES=num_tiles,
-            BLOCK_M=block_m,
+            BLOCK_M=kernel_block_m,
             BLOCK_N=block_n,
             PHYSICAL_BLOCK_STRIDE=key_cache.stride(0) // key_cache.stride(1)
             if physical_indices
             else 0,
             IS_NVFP4=is_nvfp4,
-            NVFP4_SPLIT_DIMS=is_nvfp4 and block_m <= 4,
+            NVFP4_SPLIT_DIMS=is_nvfp4 and kernel_block_m <= 4,
             num_warps=warps,
             num_stages=2,
             launch_pdl=use_pdl,
-            grid=(num_rows, num_kv_heads, num_splits),
+            grid=(num_rows, kernel_heads, num_splits),
+            **extra,
         )
         if num_splits > 1:
             _qsa_merge_splitk_kernel.warmup(
@@ -2481,12 +2523,46 @@ def warmup_qsa_sparse_paged_attention(
                 NUM_QUERY_HEADS=num_query_heads,
                 NUM_SPLITS=num_splits,
                 BLOCK_SPLITS=triton.next_power_of_2(num_splits),
-                num_warps=2,
+                num_warps=merge_warps,
                 num_stages=1,
                 launch_pdl=use_pdl,
                 grid=(num_rows, num_query_heads),
             )
+
+    for (block_n, warps, num_tiles, num_splits), grf in sorted(profiles):
+        warm_one(
+            _qsa_sparse_paged_gqa_splitk_kernel,
+            block_n,
+            warps,
+            num_tiles,
+            num_splits,
+            block_m,
+            num_kv_heads,
+            8 if num_splits >= 64 else 2,
+            dict(grf),
+        )
         warmed.append((block_n, num_splits, warps))
+    if lane_profiles:
+        lane_kernel = (
+            _qsa_sparse_paged_gqa_splitk_lane_nvfp4_kernel
+            if is_nvfp4
+            else _qsa_sparse_paged_gqa_splitk_lane_fp8_kernel
+            if cache_dtype == torch.float8_e4m3fn
+            else _qsa_sparse_paged_gqa_splitk_lane_kernel
+        )
+        for block_n, hd_split, num_splits, warps in sorted(lane_profiles):
+            warm_one(
+                lane_kernel,
+                block_n,
+                warps,
+                triton.cdiv(selection_width, block_n),
+                num_splits,
+                8,
+                num_kv_heads * hd_split,
+                _merge_num_warps(num_splits),
+                dict(HD_SPLIT=hd_split, grf_mode="256"),
+            )
+            warmed.append(("lane", block_n, num_splits, hd_split))
     return tuple(warmed)
 
 
