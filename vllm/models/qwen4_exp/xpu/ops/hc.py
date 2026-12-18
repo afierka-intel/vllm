@@ -183,7 +183,11 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
 
     HC_DIM = DIM // hc_count
     out = x.new_empty(N, HC_DIM)
-    BLOCK_SIZE = 512
+    # 1024-wide tiles give 16-byte loads per lane (4 warps x 32 lanes x 8 bf16) and are
+    # 3-6% faster once
+    # the grid is large; below 1024 rows keep the shipped 512 (more programs; and
+    # gate_mix at N~512 sits at the L2-capacity cliff).
+    BLOCK_SIZE = 1024 if N >= 1024 else 512
     _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, BLOCK_SIZE))](
         x,
         gate,
@@ -292,7 +296,7 @@ def hc_combine(
     stride_injection = injection_logits.stride(0) if injection_logits is not None else 0
 
     out = residual.new_empty(residual.shape)
-    BLOCK_SIZE = 512
+    BLOCK_SIZE = 1024 if N >= 1024 else 512
     _hc_combine_kernel[(N, triton.cdiv(hc_dim, BLOCK_SIZE))](
         block_output,
         residual,

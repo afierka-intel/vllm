@@ -34,14 +34,12 @@ def _e2m1_to_f32(code):
 
     Magnitudes {0, .5, 1, 1.5, 2, 3, 4, 6}.
     """
-    exponent = (code >> 1) & 3
-    mantissa = code & 1
-    bits = tl.where(
-        exponent == 0,
-        mantissa * (126 << 23),
-        ((exponent + 126) << 23) | (mantissa << 22),
-    )
-    return (bits | ((code & 8) << 28)).to(tl.float32, bitcast=True)
+    # The 3 magnitude bits (exponent, mantissa) go straight into the fp32
+    # exponent/mantissa field; the subnormal
+    # code 1 (0.5) falls out of the fp32 subnormal range after the final multiply by
+    # 2^126.
+    bits = ((code & 7) << 22) | ((code & 8) << 28)
+    return bits.to(tl.float32, bitcast=True) * 8.507059173023462e37
 
 
 @triton.jit
@@ -405,6 +403,1234 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         )
         if launch_pdl:
             tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit(
+    do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"],
+    do_not_specialize_on_alignment=["positions_or_counts_ptr", "token_to_req_ptr"],
+)
+def _qsa_sparse_paged_gqa_splitk_lane_kernel(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    indices_ptr,
+    positions_or_counts_ptr,
+    block_table_ptr,
+    token_to_req_ptr,
+    partial_output_ptr,
+    partial_lse_ptr,
+    output_ptr,
+    softmax_scale,
+    output_scale,
+    output_gate_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_k_block,
+    stride_k_token,
+    stride_k_head,
+    stride_v_block,
+    stride_v_token,
+    stride_v_head,
+    stride_indices_row,
+    stride_counts,
+    stride_table_req,
+    stride_output_row,
+    stride_output_head,
+    stride_output_gate_row,
+    stride_output_gate_head,
+    num_rows,
+    num_cache_blocks,
+    num_requests,
+    TOPK: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_QUERY_HEADS: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    NUM_TILES: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    PHYSICAL_BLOCK_STRIDE: tl.constexpr,
+    IS_NVFP4: tl.constexpr = False,
+    NVFP4_SPLIT_DIMS: tl.constexpr = False,
+    launch_pdl: tl.constexpr = False,
+    HD_SPLIT: tl.constexpr = 2,
+) -> None:
+    # v4: lanes = tokens.  K is read as 16 chunks of 16 head dims (two [BLOCK_N, 8]
+    # loads joined, so each lane
+    # owns one token's 16 contiguous dims == one DPAS B column).  V is read as a
+    # [BLOCK_N, HALF/8, 8] tile and
+    # permuted so lane == output column.  Q chunks use the same d-permutation and are
+    # hoisted out of the loop.
+    row = tl.program_id(0)
+    kv_head = tl.program_id(1) // HD_SPLIT
+    hd = tl.program_id(1) % HD_SPLIT
+    split_id = tl.program_id(2)
+    request = tl.load(token_to_req_ptr + row)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+
+    if PHYSICAL_BLOCK_STRIDE:
+        valid_count = tl.load(positions_or_counts_ptr + row * stride_counts)
+    else:
+        position = tl.load(positions_or_counts_ptr + row * stride_counts)
+        valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
+
+    HALF: tl.constexpr = HEAD_DIM // HD_SPLIT
+    PART: tl.constexpr = HALF // 1
+    LANES: tl.constexpr = PART // 8
+    head_offsets = tl.arange(0, BLOCK_M)
+    column_offsets = tl.arange(0, BLOCK_N)
+    first_head = kv_head * GROUP_SIZE
+    head_mask = head_offsets[:, None] < GROUP_SIZE
+    q_rows = (
+        q_ptr
+        + row * stride_q_row
+        + (first_head + head_offsets[:, None]) * stride_q_head
+    )
+    jj = tl.arange(0, 16)
+    j8 = tl.arange(0, 8)
+    lane_idx = tl.arange(0, LANES)
+    qperm = (jj % 2) * 8 + (jj // 2)
+    q0 = tl.load(q_rows + (0 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q1 = tl.load(q_rows + (1 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q2 = tl.load(q_rows + (2 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q3 = tl.load(q_rows + (3 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q4 = tl.load(q_rows + (4 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q5 = tl.load(q_rows + (5 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q6 = tl.load(q_rows + (6 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q7 = tl.load(q_rows + (7 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q8 = tl.load(q_rows + (8 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q9 = tl.load(q_rows + (9 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q10 = tl.load(q_rows + (10 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q11 = tl.load(q_rows + (11 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q12 = tl.load(q_rows + (12 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q13 = tl.load(q_rows + (13 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q14 = tl.load(q_rows + (14 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+    q15 = tl.load(q_rows + (15 * 16 + qperm)[None, :], mask=head_mask, other=0.0)
+
+    max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
+    normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc0 = tl.zeros((BLOCK_M, PART), dtype=tl.float32)
+    score_scale = softmax_scale * 1.4426950408889634
+
+    tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
+
+    for tile in range(split_id, tile_end, NUM_SPLITS):
+        columns = tile * BLOCK_N + column_offsets
+        if PHYSICAL_BLOCK_STRIDE:
+            selected_token = tl.load(
+                indices_ptr + row * stride_indices_row + columns,
+                mask=columns < TOPK,
+                other=-1,
+            )
+        else:
+            selected_token = qsa_selected_tokens(
+                indices_ptr + row * stride_indices_row,
+                position,
+                columns,
+                BLOCK_TOPK,
+                COMPRESS_RATIO,
+            )
+        safe_token = tl.maximum(selected_token, 0)
+        valid = (request >= 0) & (request < num_requests) & (selected_token >= 0)
+        if PHYSICAL_BLOCK_STRIDE:
+            physical_page = safe_token // PHYSICAL_BLOCK_STRIDE
+            page_offset = safe_token % PHYSICAL_BLOCK_STRIDE
+            valid &= page_offset < PAGE_SIZE
+        else:
+            selected_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid &= selected_page < PAGE_TABLE_WIDTH
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_req
+                + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
+        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        k_rows = (
+            k_cache_ptr
+            + safe_page * stride_k_block
+            + page_offset * stride_k_token
+            + kv_head * stride_k_head
+        )
+        scores = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        ka = tl.load(
+            k_rows[:, None] + 0 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 0 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q0, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 1 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 1 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q1, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 2 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 2 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q2, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 3 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 3 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q3, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 4 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 4 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q4, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 5 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 5 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q5, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 6 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 6 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q6, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 7 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 7 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q7, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 8 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 8 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q8, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 9 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 9 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q9, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 10 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 10 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q10, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 11 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 11 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q11, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 12 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 12 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q12, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 13 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 13 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q13, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 14 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 14 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q14, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        ka = tl.load(
+            k_rows[:, None] + 15 * 16 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        kb = tl.load(
+            k_rows[:, None] + 15 * 16 + 8 + j8[None, :], mask=valid[:, None], other=0.0
+        )
+        scores = tl.dot(
+            q15, tl.trans(tl.reshape(tl.join(ka, kb), (BLOCK_N, 16))), acc=scores
+        )
+        scores *= score_scale
+        scores = tl.where(valid[None, :], scores, -1.0e20)
+        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.where(
+            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
+        )
+        p_bf = probabilities.to(
+            v_cache_ptr.dtype.element_ty
+            if v_cache_ptr.dtype.element_ty != tl.float8e4nv
+            else tl.bfloat16
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+        max_value = next_max
+        v_rows = (
+            v_cache_ptr
+            + safe_page * stride_v_block
+            + page_offset * stride_v_token
+            + kv_head * stride_v_head
+            + hd * HALF
+        )
+        values3 = tl.load(
+            v_rows[:, None, None]
+            + (0 * PART + lane_idx[None, :, None] * 8 + j8[None, None, :]),
+            mask=valid[:, None, None],
+            other=0.0,
+        )
+        values = _maybe_dequant(
+            tl.reshape(tl.permute(values3, (0, 2, 1)), (BLOCK_N, PART))
+        )
+        acc0 = tl.dot(p_bf, values, acc=acc0 * alpha[:, None])
+
+    has_values = normalizer > 0
+    inv_normalizer = output_scale / tl.maximum(normalizer, 1.0e-20)
+    output_mask = head_offsets[:, None] < GROUP_SIZE
+    out0 = tl.reshape(
+        tl.permute(tl.reshape(acc0, (BLOCK_M, 8, LANES)), (0, 2, 1)), (BLOCK_M, PART)
+    )
+    dims0 = hd * HALF + 0 * PART + tl.arange(0, PART)
+    norm0 = tl.where(has_values[:, None], out0 * inv_normalizer[:, None], 0.0)
+    if NUM_SPLITS == 1:
+        n0 = norm0.to(output_ptr.dtype.element_ty)
+        gate0 = tl.load(
+            output_gate_ptr
+            + row * stride_output_gate_row
+            + (first_head + head_offsets[:, None]) * stride_output_gate_head
+            + dims0[None, :],
+            mask=output_mask,
+            other=0.0,
+        ).to(tl.float32)
+        tl.store(
+            output_ptr
+            + row * stride_output_row
+            + (first_head + head_offsets[:, None]) * stride_output_head
+            + dims0[None, :],
+            n0.to(tl.float32) * tl.sigmoid(gate0),
+            mask=output_mask,
+        )
+    else:
+        partial_row = (split_id * num_rows + row).to(tl.int64)
+        tl.store(
+            partial_output_ptr
+            + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None])
+            * HEAD_DIM
+            + dims0[None, :],
+            norm0,
+            mask=output_mask,
+        )
+    if NUM_SPLITS > 1:
+        partial_lse = tl.where(
+            has_values,
+            max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)),
+            -float("inf"),
+        )
+        partial_row = (split_id * num_rows + row).to(tl.int64)
+        tl.store(
+            partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets,
+            partial_lse,
+            mask=(head_offsets < GROUP_SIZE) & (hd == 0),
+        )
+
+
+@triton.jit
+def _e4m3_pat_sx(u8):
+    # sign-extend the byte: bits 15..8 hold copies of the sign; (x << 7) & 0xBF80 keeps
+    # sign at bit 15, e/m at 13..7
+    x = u8.to(tl.int8, bitcast=True).to(tl.int16)
+    return ((x << 7) & -16512).to(tl.float16, bitcast=True)
+
+
+@triton.jit(
+    do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"],
+    do_not_specialize_on_alignment=["positions_or_counts_ptr", "token_to_req_ptr"],
+)
+def _qsa_sparse_paged_gqa_splitk_lane_fp8_kernel(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    indices_ptr,
+    positions_or_counts_ptr,
+    block_table_ptr,
+    token_to_req_ptr,
+    partial_output_ptr,
+    partial_lse_ptr,
+    output_ptr,
+    softmax_scale,
+    output_scale,
+    output_gate_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_k_block,
+    stride_k_token,
+    stride_k_head,
+    stride_v_block,
+    stride_v_token,
+    stride_v_head,
+    stride_indices_row,
+    stride_counts,
+    stride_table_req,
+    stride_output_row,
+    stride_output_head,
+    stride_output_gate_row,
+    stride_output_gate_head,
+    num_rows,
+    num_cache_blocks,
+    num_requests,
+    TOPK: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_QUERY_HEADS: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    NUM_TILES: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    PHYSICAL_BLOCK_STRIDE: tl.constexpr,
+    IS_NVFP4: tl.constexpr = False,
+    NVFP4_SPLIT_DIMS: tl.constexpr = False,
+    launch_pdl: tl.constexpr = False,
+    HD_SPLIT: tl.constexpr = 2,
+) -> None:
+    # v4: lanes = tokens.  K is read as 16 chunks of 16 head dims (two [BLOCK_N, 8]
+    # loads joined, so each lane
+    # owns one token's 16 contiguous dims == one DPAS B column).  V is read as a
+    # [BLOCK_N, HALF/8, 8] tile and
+    # permuted so lane == output column.  Q chunks use the same d-permutation and are
+    # hoisted out of the loop.
+    row = tl.program_id(0)
+    kv_head = tl.program_id(1) // HD_SPLIT
+    hd = tl.program_id(1) % HD_SPLIT
+    split_id = tl.program_id(2)
+    request = tl.load(token_to_req_ptr + row)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+
+    if PHYSICAL_BLOCK_STRIDE:
+        valid_count = tl.load(positions_or_counts_ptr + row * stride_counts)
+    else:
+        position = tl.load(positions_or_counts_ptr + row * stride_counts)
+        valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
+
+    HALF: tl.constexpr = HEAD_DIM // HD_SPLIT
+    PART: tl.constexpr = HALF // 1
+    LANES: tl.constexpr = PART // 8
+    head_offsets = tl.arange(0, BLOCK_M)
+    column_offsets = tl.arange(0, BLOCK_N)
+    first_head = kv_head * GROUP_SIZE
+    head_mask = head_offsets[:, None] < GROUP_SIZE
+    q_rows = (
+        q_ptr.to(tl.pointer_type(tl.uint8))
+        + row * stride_q_row
+        + (first_head + head_offsets[:, None]) * stride_q_head
+    )
+    jj = tl.arange(0, 16)
+    j8 = tl.arange(0, 8)
+    i4 = tl.arange(0, 4)
+    lane_idx = tl.arange(0, LANES)
+    qperm = (jj // 4) * 4 + ((jj % 4) // 2) + (jj % 2) * 2
+    q0 = _e4m3_pat_sx(
+        tl.load(q_rows + (0 * 16 + qperm)[None, :], mask=head_mask, other=0)
+    )
+    q1 = _e4m3_pat_sx(
+        tl.load(q_rows + (1 * 16 + qperm)[None, :], mask=head_mask, other=0)
+    )
+    q2 = _e4m3_pat_sx(
+        tl.load(q_rows + (2 * 16 + qperm)[None, :], mask=head_mask, other=0)
+    )
+    q3 = _e4m3_pat_sx(
+        tl.load(q_rows + (3 * 16 + qperm)[None, :], mask=head_mask, other=0)
+    )
+    q4 = _e4m3_pat_sx(
+        tl.load(q_rows + (4 * 16 + qperm)[None, :], mask=head_mask, other=0)
+    )
+    q5 = _e4m3_pat_sx(
+        tl.load(q_rows + (5 * 16 + qperm)[None, :], mask=head_mask, other=0)
+    )
+    q6 = _e4m3_pat_sx(
+        tl.load(q_rows + (6 * 16 + qperm)[None, :], mask=head_mask, other=0)
+    )
+    q7 = _e4m3_pat_sx(
+        tl.load(q_rows + (7 * 16 + qperm)[None, :], mask=head_mask, other=0)
+    )
+    q8 = _e4m3_pat_sx(
+        tl.load(q_rows + (8 * 16 + qperm)[None, :], mask=head_mask, other=0)
+    )
+
+    max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
+    normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc0 = tl.zeros((BLOCK_M, PART), dtype=tl.float32)
+    score_scale = softmax_scale * 1.4426950408889634 * 65536.0
+
+    tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
+
+    for tile in range(split_id, tile_end, NUM_SPLITS):
+        columns = tile * BLOCK_N + column_offsets
+        if PHYSICAL_BLOCK_STRIDE:
+            selected_token = tl.load(
+                indices_ptr + row * stride_indices_row + columns,
+                mask=columns < TOPK,
+                other=-1,
+            )
+        else:
+            selected_token = qsa_selected_tokens(
+                indices_ptr + row * stride_indices_row,
+                position,
+                columns,
+                BLOCK_TOPK,
+                COMPRESS_RATIO,
+            )
+        safe_token = tl.maximum(selected_token, 0)
+        valid = (request >= 0) & (request < num_requests) & (selected_token >= 0)
+        if PHYSICAL_BLOCK_STRIDE:
+            physical_page = safe_token // PHYSICAL_BLOCK_STRIDE
+            page_offset = safe_token % PHYSICAL_BLOCK_STRIDE
+            valid &= page_offset < PAGE_SIZE
+        else:
+            selected_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid &= selected_page < PAGE_TABLE_WIDTH
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_req
+                + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
+        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        k_rows = (
+            k_cache_ptr.to(tl.pointer_type(tl.uint8))
+            + safe_page * stride_k_block
+            + page_offset * stride_k_token
+            + kv_head * stride_k_head
+        )
+        k_rows32 = (
+            (k_rows // 4).to(tl.pointer_type(tl.int32))
+            if False
+            else (
+                k_cache_ptr.to(tl.pointer_type(tl.int32))
+                + (
+                    safe_page * stride_k_block
+                    + page_offset * stride_k_token
+                    + kv_head * stride_k_head
+                )
+                // 4
+            )
+        )
+        scores = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        w = tl.load(
+            k_rows32[:, None] + 0 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q0, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        w = tl.load(
+            k_rows32[:, None] + 1 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q1, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        w = tl.load(
+            k_rows32[:, None] + 2 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q2, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        w = tl.load(
+            k_rows32[:, None] + 3 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q3, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        w = tl.load(
+            k_rows32[:, None] + 4 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q4, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        w = tl.load(
+            k_rows32[:, None] + 5 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q5, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        w = tl.load(
+            k_rows32[:, None] + 6 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q6, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        w = tl.load(
+            k_rows32[:, None] + 7 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q7, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        w = tl.load(
+            k_rows32[:, None] + 8 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q8, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        q9 = _e4m3_pat_sx(
+            tl.load(
+                q_rows + ((9 * 16 + qperm) ^ (tile >> 30))[None, :],
+                mask=head_mask,
+                other=0,
+            )
+        )
+        w = tl.load(
+            k_rows32[:, None] + 9 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q9, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        q10 = _e4m3_pat_sx(
+            tl.load(
+                q_rows + ((10 * 16 + qperm) ^ (tile >> 30))[None, :],
+                mask=head_mask,
+                other=0,
+            )
+        )
+        w = tl.load(
+            k_rows32[:, None] + 10 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q10, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        q11 = _e4m3_pat_sx(
+            tl.load(
+                q_rows + ((11 * 16 + qperm) ^ (tile >> 30))[None, :],
+                mask=head_mask,
+                other=0,
+            )
+        )
+        w = tl.load(
+            k_rows32[:, None] + 11 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q11, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        q12 = _e4m3_pat_sx(
+            tl.load(
+                q_rows + ((12 * 16 + qperm) ^ (tile >> 30))[None, :],
+                mask=head_mask,
+                other=0,
+            )
+        )
+        w = tl.load(
+            k_rows32[:, None] + 12 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q12, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        q13 = _e4m3_pat_sx(
+            tl.load(
+                q_rows + ((13 * 16 + qperm) ^ (tile >> 30))[None, :],
+                mask=head_mask,
+                other=0,
+            )
+        )
+        w = tl.load(
+            k_rows32[:, None] + 13 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q13, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        q14 = _e4m3_pat_sx(
+            tl.load(
+                q_rows + ((14 * 16 + qperm) ^ (tile >> 30))[None, :],
+                mask=head_mask,
+                other=0,
+            )
+        )
+        w = tl.load(
+            k_rows32[:, None] + 14 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q14, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        q15 = _e4m3_pat_sx(
+            tl.load(
+                q_rows + ((15 * 16 + qperm) ^ (tile >> 30))[None, :],
+                mask=head_mask,
+                other=0,
+            )
+        )
+        w = tl.load(
+            k_rows32[:, None] + 15 * 4 + i4[None, :], mask=valid[:, None], other=0
+        )
+        ev = ((w << 7) & 0x3F803F80) | ((w << 8) & -2147450880)
+        od = ((w >> 1) & 0x3F803F80) | (w & -2147450880)
+        kk = tl.reshape(
+            tl.permute(
+                tl.join(
+                    tl.join(ev.to(tl.int16), (ev >> 16).to(tl.int16)),
+                    tl.join(od.to(tl.int16), (od >> 16).to(tl.int16)),
+                ),
+                (0, 1, 3, 2),
+            ),
+            (BLOCK_N, 16),
+        )
+        scores = tl.dot(q15, tl.trans(kk).to(tl.float16, bitcast=True), acc=scores)
+        scores *= score_scale
+        scores = tl.where(valid[None, :], scores, -1.0e20)
+        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.where(
+            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
+        )
+        p_bf = probabilities.to(tl.float16)
+        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+        max_value = next_max
+        v_rows = (
+            v_cache_ptr.to(tl.pointer_type(tl.uint8))
+            + safe_page * stride_v_block
+            + page_offset * stride_v_token
+            + kv_head * stride_v_head
+            + hd * HALF
+        )
+        values3 = tl.load(
+            v_rows[:, None, None]
+            + (0 * PART + lane_idx[None, :, None] * 8 + j8[None, None, :]),
+            mask=valid[:, None, None],
+            other=0,
+        )
+        values = tl.reshape(
+            tl.permute(_e4m3_pat_sx(values3), (0, 2, 1)), (BLOCK_N, PART)
+        )
+        acc0 = tl.dot(p_bf, values, acc=acc0 * alpha[:, None])
+
+    has_values = normalizer > 0
+    inv_normalizer = (output_scale * 256.0) / tl.maximum(normalizer, 1.0e-20)
+    output_mask = head_offsets[:, None] < GROUP_SIZE
+    out0 = tl.reshape(
+        tl.permute(tl.reshape(acc0, (BLOCK_M, 8, LANES)), (0, 2, 1)), (BLOCK_M, PART)
+    )
+    dims0 = hd * HALF + 0 * PART + tl.arange(0, PART)
+    norm0 = tl.where(has_values[:, None], out0 * inv_normalizer[:, None], 0.0)
+    if NUM_SPLITS == 1:
+        n0 = norm0.to(output_ptr.dtype.element_ty)
+        gate0 = tl.load(
+            output_gate_ptr
+            + row * stride_output_gate_row
+            + (first_head + head_offsets[:, None]) * stride_output_gate_head
+            + dims0[None, :],
+            mask=output_mask,
+            other=0.0,
+        ).to(tl.float32)
+        tl.store(
+            output_ptr
+            + row * stride_output_row
+            + (first_head + head_offsets[:, None]) * stride_output_head
+            + dims0[None, :],
+            n0.to(tl.float32) * tl.sigmoid(gate0),
+            mask=output_mask,
+        )
+    else:
+        partial_row = (split_id * num_rows + row).to(tl.int64)
+        tl.store(
+            partial_output_ptr
+            + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None])
+            * HEAD_DIM
+            + dims0[None, :],
+            norm0,
+            mask=output_mask,
+        )
+    if NUM_SPLITS > 1:
+        partial_lse = tl.where(
+            has_values,
+            max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)),
+            -float("inf"),
+        )
+        partial_row = (split_id * num_rows + row).to(tl.int64)
+        tl.store(
+            partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets,
+            partial_lse,
+            mask=(head_offsets < GROUP_SIZE) & (hd == 0),
+        )
+
+
+@triton.jit
+def _e4m3_scale_f32(u8):
+    """E4M3FN scale byte -> fp32: 4 integer ops + 1 multiply, exact; the 0x7F/0xFF NaN
+    codes stay NaN."""
+    x = u8.to(tl.int32)
+    bits = ((x & 0x7F) << 20) | ((x & 0x80) << 24)
+    value = bits.to(tl.float32, bitcast=True) * 1.329227995784916e36
+    return tl.where((x & 0x7F) == 0x7F, float("nan"), value)
+
+
+@triton.jit
+def _e2m1_scaled_bf16(code, scale):
+    """E2M1 code (bit 3 = sign) times an fp32 scale -> bf16 (exact: <= 6 significant
+    bits)."""
+    bits = ((code & 7) << 22) | ((code & 8) << 28)
+    return ((bits.to(tl.float32, bitcast=True) * 8.507059173023462e37) * scale).to(
+        tl.bfloat16
+    )
+
+
+@triton.jit(
+    do_not_specialize=["num_rows", "num_requests", "num_cache_blocks"],
+    do_not_specialize_on_alignment=["positions_or_counts_ptr", "token_to_req_ptr"],
+)
+def _qsa_sparse_paged_gqa_splitk_lane_nvfp4_kernel(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    indices_ptr,
+    positions_or_counts_ptr,
+    block_table_ptr,
+    token_to_req_ptr,
+    partial_output_ptr,
+    partial_lse_ptr,
+    output_ptr,
+    softmax_scale,
+    output_scale,
+    output_gate_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_k_block,
+    stride_k_token,
+    stride_k_head,
+    stride_v_block,
+    stride_v_token,
+    stride_v_head,
+    stride_indices_row,
+    stride_counts,
+    stride_table_req,
+    stride_output_row,
+    stride_output_head,
+    stride_output_gate_row,
+    stride_output_gate_head,
+    num_rows,
+    num_cache_blocks,
+    num_requests,
+    TOPK: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_QUERY_HEADS: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    NUM_TILES: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    PHYSICAL_BLOCK_STRIDE: tl.constexpr,
+    IS_NVFP4: tl.constexpr = False,
+    NVFP4_SPLIT_DIMS: tl.constexpr = False,
+    launch_pdl: tl.constexpr = False,
+    HD_SPLIT: tl.constexpr = 2,
+    K_CHUNKS_PER_ITER: tl.constexpr = 2,
+) -> None:
+    # NVFP4 lanes = tokens.  K chunk c (16 head dims) is 8 packed bytes + one E4M3 scale
+    # byte per lane (lane = token);
+    # low/high nibbles are decoded to bf16 pairs (2j, 2j+1) and joined, which is exactly
+    # the DPAS B operand order.
+    # V is read like the bf16 lane kernel (lane = 8 consecutive output columns = 4
+    # packed bytes + 1 scale byte).
+    row = tl.program_id(0)
+    kv_head = tl.program_id(1) // HD_SPLIT
+    hd = tl.program_id(1) % HD_SPLIT
+    split_id = tl.program_id(2)
+    request = tl.load(token_to_req_ptr + row)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+
+    if PHYSICAL_BLOCK_STRIDE:
+        valid_count = tl.load(positions_or_counts_ptr + row * stride_counts)
+    else:
+        position = tl.load(positions_or_counts_ptr + row * stride_counts)
+        valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
+
+    HALF: tl.constexpr = HEAD_DIM // HD_SPLIT
+    PART: tl.constexpr = HALF
+    LANES: tl.constexpr = PART // 8
+    PACKED: tl.constexpr = HEAD_DIM // 2
+    head_offsets = tl.arange(0, BLOCK_M)
+    column_offsets = tl.arange(0, BLOCK_N)
+    first_head = kv_head * GROUP_SIZE
+    head_mask = head_offsets[:, None] < GROUP_SIZE
+    q_rows = (
+        q_ptr
+        + row * stride_q_row
+        + (first_head + head_offsets[:, None]) * stride_q_head
+    )
+    jj = tl.arange(0, 16)
+    j8 = tl.arange(0, 8)
+    j4 = tl.arange(0, 4)
+    lane_idx = tl.arange(0, LANES)
+    qperm = (jj % 8) * 2 + jj // 8
+    max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
+    normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc0 = tl.zeros((BLOCK_M, PART), dtype=tl.float32)
+    score_scale = softmax_scale * 1.4426950408889634
+
+    tile_end = tl.minimum(NUM_TILES, tl.cdiv(tl.minimum(valid_count, TOPK), BLOCK_N))
+
+    for tile in range(split_id, tile_end, NUM_SPLITS):
+        columns = tile * BLOCK_N + column_offsets
+        if PHYSICAL_BLOCK_STRIDE:
+            selected_token = tl.load(
+                indices_ptr + row * stride_indices_row + columns,
+                mask=columns < TOPK,
+                other=-1,
+            )
+        else:
+            selected_token = qsa_selected_tokens(
+                indices_ptr + row * stride_indices_row,
+                position,
+                columns,
+                BLOCK_TOPK,
+                COMPRESS_RATIO,
+            )
+        safe_token = tl.maximum(selected_token, 0)
+        valid = (request >= 0) & (request < num_requests) & (selected_token >= 0)
+        if PHYSICAL_BLOCK_STRIDE:
+            physical_page = safe_token // PHYSICAL_BLOCK_STRIDE
+            page_offset = safe_token % PHYSICAL_BLOCK_STRIDE
+            valid &= page_offset < PAGE_SIZE
+        else:
+            selected_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid &= selected_page < PAGE_TABLE_WIDTH
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_req
+                + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
+        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        k_rows = (
+            k_cache_ptr
+            + safe_page * stride_k_block
+            + page_offset * stride_k_token
+            + kv_head * stride_k_head
+        )
+        scores = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        # K is consumed in 16 chunks of 16 head dims; a runtime loop over groups of
+        # K_CHUNKS_PER_ITER unrolled chunks
+        # bounds the live ranges (a fully unrolled body lets the scheduler hoist every
+        # chunk's decode: 301 spills on triton main).
+        for cc in range(16 // K_CHUNKS_PER_ITER):
+            for c in tl.static_range(K_CHUNKS_PER_ITER):
+                chunk = cc * K_CHUNKS_PER_ITER + c
+                k_bytes = tl.load(
+                    k_rows[None, :] + (chunk * 8 + j8)[:, None],
+                    mask=valid[None, :],
+                    other=0,
+                ).to(tl.int32)
+                k_scale = _e4m3_scale_f32(
+                    tl.load(k_rows + PACKED + chunk, mask=valid, other=0)
+                )[None, :]
+                k_chunk = tl.reshape(
+                    tl.trans(
+                        tl.join(
+                            _e2m1_scaled_bf16(k_bytes & 15, k_scale),
+                            _e2m1_scaled_bf16(k_bytes >> 4, k_scale),
+                        ),
+                        (2, 0, 1),
+                    ),
+                    (16, BLOCK_N),
+                )
+                q_chunk = tl.load(
+                    q_rows + (chunk * 16 + qperm)[None, :], mask=head_mask, other=0.0
+                )
+                scores = tl.dot(q_chunk, k_chunk, acc=scores)
+        scores *= score_scale
+        scores = tl.where(valid[None, :], scores, -1.0e20)
+        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.where(
+            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
+        )
+        p_bf = probabilities.to(tl.bfloat16)
+        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+        max_value = next_max
+        v_rows = (
+            v_cache_ptr
+            + safe_page * stride_v_block
+            + page_offset * stride_v_token
+            + kv_head * stride_v_head
+        )
+        vb = tl.load(
+            v_rows[:, None, None]
+            + (hd * (HALF // 2) + lane_idx[None, :, None] * 4 + j4[None, None, :]),
+            mask=valid[:, None, None],
+            other=0,
+        ).to(tl.int32)
+        vs = _e4m3_scale_f32(
+            tl.load(
+                v_rows[:, None] + (PACKED + hd * (HALF // 16) + lane_idx[None, :] // 2),
+                mask=valid[:, None],
+                other=0,
+            )
+        )[:, :, None]
+        values3 = tl.reshape(
+            tl.join(_e2m1_scaled_bf16(vb & 15, vs), _e2m1_scaled_bf16(vb >> 4, vs)),
+            (BLOCK_N, LANES, 8),
+        )
+        values = tl.reshape(tl.permute(values3, (0, 2, 1)), (BLOCK_N, PART))
+        acc0 = tl.dot(p_bf, values, acc=acc0 * alpha[:, None])
+
+    has_values = normalizer > 0
+    inv_normalizer = output_scale / tl.maximum(normalizer, 1.0e-20)
+    output_mask = head_offsets[:, None] < GROUP_SIZE
+    out0 = tl.reshape(
+        tl.permute(tl.reshape(acc0, (BLOCK_M, 8, LANES)), (0, 2, 1)), (BLOCK_M, PART)
+    )
+    dims0 = hd * HALF + 0 * PART + tl.arange(0, PART)
+    norm0 = tl.where(has_values[:, None], out0 * inv_normalizer[:, None], 0.0)
+    if NUM_SPLITS == 1:
+        n0 = norm0.to(output_ptr.dtype.element_ty)
+        gate0 = tl.load(
+            output_gate_ptr
+            + row * stride_output_gate_row
+            + (first_head + head_offsets[:, None]) * stride_output_gate_head
+            + dims0[None, :],
+            mask=output_mask,
+            other=0.0,
+        ).to(tl.float32)
+        tl.store(
+            output_ptr
+            + row * stride_output_row
+            + (first_head + head_offsets[:, None]) * stride_output_head
+            + dims0[None, :],
+            n0.to(tl.float32) * tl.sigmoid(gate0),
+            mask=output_mask,
+        )
+    else:
+        partial_row = (split_id * num_rows + row).to(tl.int64)
+        tl.store(
+            partial_output_ptr
+            + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None])
+            * HEAD_DIM
+            + dims0[None, :],
+            norm0,
+            mask=output_mask,
+        )
+    if NUM_SPLITS > 1:
+        partial_lse = tl.where(
+            has_values,
+            max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)),
+            -float("inf"),
+        )
+        partial_row = (split_id * num_rows + row).to(tl.int64)
+        tl.store(
+            partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets,
+            partial_lse,
+            mask=(head_offsets < GROUP_SIZE) & (hd == 0),
+        )
 
 
 @triton.jit(do_not_specialize=["num_rows"])
@@ -813,6 +2039,115 @@ def qsa_sparse_paged_attention(
     )
 
 
+# Lane-per-token DPAS kernel: one warp per program, K/V gathered with lanes = tokens so
+# the
+# DPAS B operand needs no SLM transpose.  HD_SPLIT programs per (row, kv head, split)
+# each own HEAD_DIM/HD_SPLIT
+# output columns (QK is recomputed in each).  Tuned on B60 for head_dim 256, group size
+# <= 8.
+_LANE_HD_SPLIT = 2
+_LANE_BLOCK_N = 16
+# Number of one-warp programs to keep in flight: rows * kv_heads * HD_SPLIT * splits.
+# One wave of the hardware
+# threads at 256 GRF (Arc Pro B60: 160 EU x 4 threads = 640) was best for 1..256 decode
+# rows on TP1/TP2/TP4;
+# fewer programs underfill the GPU, more cost merge traffic and a second wave.  The
+# target probably scales with
+# the EU count (not measured on B70).
+_LANE_TARGET_PROGRAMS = 512
+_LANE_MAX_SPLITS = 128
+# fp8 KV: the e4m3 values are converted with integer bit operations (the part has no fp8
+# hardware convert); the
+# NaN codes 0x7F/0xFF decode to +-480 (a real KV cache never stores NaN).  Set False to
+# use the shipped kernel and
+# its NaN semantics.
+_LANE_FP8 = True
+# Rows from which the fp8 lane kernel is used (shipped kernel below).  Set from
+# measurements, see the series README.
+_LANE_FP8_MIN_ROWS = 1
+# NVFP4 KV lane kernel.  At 1 decode row the shipped kernel is ~10% faster, so the lane
+# kernel starts at 2 rows.
+_LANE_NVFP4 = True
+_LANE_NVFP4_MIN_ROWS = 2
+# Pin grf_mode="256" on the shipped (non-lane) split-K launch, see _xpu_grf_kwargs.  Off
+# by default.
+_XPU_PIN_GRF = False
+
+
+def _lane_config(
+    num_rows: int, num_kv_heads: int, num_columns: int
+) -> tuple[int, int, int, int]:
+    """(block_n, hd_split, num_splits, num_warps) of the lane kernel.
+
+    num_splits = _LANE_TARGET_PROGRAMS / (rows * kv_heads * HD_SPLIT) rounded to a power
+    of two, in [1, 128].
+    One split writes the output directly (no merge kernel, no fp32 partial workspace);
+    this is the best choice
+    from about 256 rows (decode) up to full prefill chunks.
+    """
+    want = _LANE_TARGET_PROGRAMS / (num_rows * num_kv_heads * _LANE_HD_SPLIT)
+    num_splits = 1 if want <= 1.0 else 2 ** round(math.log2(want))
+    num_tiles = triton.cdiv(num_columns, _LANE_BLOCK_N)
+    return (
+        _LANE_BLOCK_N,
+        _LANE_HD_SPLIT,
+        min(num_splits, _LANE_MAX_SPLITS, num_tiles),
+        1,
+    )
+
+
+def _merge_num_warps(num_splits: int) -> int:
+    """Merge kernel warps: 2 warps spill 170 / 457 fp32 slots at 64 / 128 splits (device
+    time 2x-4x worse)."""
+    if num_splits >= 128:
+        return 16
+    return 8 if num_splits >= 32 else 2
+
+
+def _fp8_lane_aligned(k_cache):
+    # the fp8 lane kernel reads K as int32 words (4 fp8 per word): base pointer and
+    # block/token/head strides must be multiples of 4 bytes
+    return k_cache.data_ptr() % 4 == 0 and all(s % 4 == 0 for s in k_cache.stride()[:3])
+
+
+def _use_lane_kernel(q, k_cache, group_size):
+    if q.shape[2] != 256 or group_size > 8:
+        return False
+    if k_cache.dtype == torch.bfloat16:
+        return True
+    if k_cache.dtype == torch.uint8:
+        return _LANE_NVFP4 and q.shape[0] >= _LANE_NVFP4_MIN_ROWS
+    return (
+        _LANE_FP8
+        and k_cache.dtype == torch.float8_e4m3fn
+        and q.shape[0] >= _LANE_FP8_MIN_ROWS
+        and _fp8_lane_aligned(k_cache)
+    )
+
+
+def _xpu_grf_kwargs(is_nvfp4: bool, num_rows: int) -> dict:
+    """grf_mode of the shipped (non-lane) split-K launch
+    (intel-xpu-backend-for-triton#9190).
+
+    Compilers that keep a spilling 128-GRF build below their rebuild threshold run
+    few-row decode up to 2.3x
+    slower than at 256 GRF when the L2 cache is warm (fp8 1 row 71.7 -> 30.7 us on
+    main), but 1.4x faster at
+    128 GRF when the cache is cold, so the sign depends on the cache state: with a cold
+    L2 the pin costs fp8 1 row
+    0.87-0.89x and NVFP4 1 row 0.79x (3.9.1 nightly / main).  Which case real decode
+    looks like is not settled by
+    microbenchmarks, so the pin is off by default: measure end to end before enabling
+    it.  NVFP4 with many rows
+    (>= 64) and prefill is faster at the compiler default.  Stock 3.9.0 already builds
+    these kernels at 256 GRF, so
+    the pin is a no-op there.
+    """
+    if not _XPU_PIN_GRF:
+        return {}
+    return {} if is_nvfp4 and num_rows > 16 else {"grf_mode": "256"}
+
+
 def _qsa_sparse_paged_splitk(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -843,13 +2178,21 @@ def _qsa_sparse_paged_splitk(
         block_topk = 0
         selection_width = indices.shape[1]
     is_nvfp4 = k_cache.dtype == torch.uint8
-    block_n, partial_warps, num_tiles, num_splits = _select_config(
-        q.shape[0],
-        k_cache.shape[2],
-        block_m,
-        selection_width,
-        _cache_kind(k_cache.dtype),
-    )
+    lane_path = _use_lane_kernel(q, k_cache, group_size)
+    if lane_path:
+        block_n, hd_split, num_splits, partial_warps = _lane_config(
+            q.shape[0], k_cache.shape[2], selection_width
+        )
+        num_tiles = triton.cdiv(selection_width, block_n)
+        block_m = 8
+    else:
+        block_n, partial_warps, num_tiles, num_splits = _select_config(
+            q.shape[0],
+            k_cache.shape[2],
+            block_m,
+            selection_width,
+            _cache_kind(k_cache.dtype),
+        )
 
     # Split=1 writes output directly and compiles out all workspace accesses.
     if num_splits == 1:
@@ -870,7 +2213,21 @@ def _qsa_sparse_paged_splitk(
     # Only overlap when a merge kernel follows; single-pass has no consumer to chain.
     use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
-    _qsa_sparse_paged_gqa_splitk_kernel[partial_grid](
+    kernel = _qsa_sparse_paged_gqa_splitk_kernel
+    extra: dict[str, int | str] = {}
+    if lane_path:
+        if k_cache.dtype == torch.uint8:
+            kernel = _qsa_sparse_paged_gqa_splitk_lane_nvfp4_kernel
+        elif k_cache.dtype == torch.float8_e4m3fn:
+            kernel = _qsa_sparse_paged_gqa_splitk_lane_fp8_kernel
+        else:
+            kernel = _qsa_sparse_paged_gqa_splitk_lane_kernel
+        partial_grid = (q.shape[0], k_cache.shape[2] * hd_split, num_splits)
+        # The lane kernels are 1-warp, large-GRF builds (128 GRF was slower).
+        extra = {"HD_SPLIT": hd_split, "grf_mode": "256"}
+    else:
+        extra = _xpu_grf_kwargs(is_nvfp4, q.shape[0])
+    kernel[partial_grid](
         q,
         k_cache,
         v_cache,
@@ -922,6 +2279,7 @@ def _qsa_sparse_paged_splitk(
         num_warps=partial_warps,
         num_stages=2,
         launch_pdl=use_pdl,
+        **extra,
     )
     if num_splits == 1:
         return out
@@ -940,7 +2298,9 @@ def _qsa_sparse_paged_splitk(
         NUM_QUERY_HEADS=q.shape[1],
         NUM_SPLITS=num_splits,
         BLOCK_SPLITS=triton.next_power_of_2(num_splits),
-        num_warps=2,
+        num_warps=_merge_num_warps(num_splits)
+        if lane_path
+        else (8 if num_splits >= 64 else 2),
         num_stages=1,
         launch_pdl=use_pdl,
     )
@@ -975,11 +2335,41 @@ def warmup_qsa_sparse_paged_attention(
     group_size = num_query_heads // num_kv_heads
     block_m = triton.next_power_of_2(group_size)
 
-    # Every config the dispatch can pick for this group size.
+    # Every config the dispatch can pick for this group size.  The lane kernels serve
+    # every row count from
+    # `lane_min_rows` up (see _use_lane_kernel); the shipped kernel serves the rest, and
+    # everything when the lane
+    # path does not apply (other head sizes, groups above 8, misaligned fp8 caches).
+    lane_min_rows = None
+    if head_dim == 256 and group_size <= 8:
+        if cache_dtype == torch.bfloat16:
+            lane_min_rows = 1
+        elif (
+            cache_dtype == torch.float8_e4m3fn
+            and _LANE_FP8
+            and _fp8_lane_aligned(key_cache)
+        ):
+            lane_min_rows = _LANE_FP8_MIN_ROWS
+        elif cache_dtype == torch.uint8 and _LANE_NVFP4:
+            lane_min_rows = _LANE_NVFP4_MIN_ROWS
+    shipped_rows = range(1, 8193) if lane_min_rows is None else range(1, lane_min_rows)
     profiles = {
-        _select_config(num_rows, num_kv_heads, block_m, selection_width, cache_kind)
-        for num_rows in range(1, 8193)
+        (
+            _select_config(
+                num_rows, num_kv_heads, block_m, selection_width, cache_kind
+            ),
+            tuple(sorted(_xpu_grf_kwargs(is_nvfp4, num_rows).items())),
+        )
+        for num_rows in shipped_rows
     }
+    lane_profiles = (
+        set()
+        if lane_min_rows is None
+        else {
+            _lane_config(num_rows, num_kv_heads, selection_width)
+            for num_rows in range(lane_min_rows, 8193)
+        }
+    )
 
     # Preserve stride specialization. Batch and cache-pool sizes are runtime
     # bounds, so do_not_specialize lets warmup cover their different values.
@@ -1023,7 +2413,18 @@ def warmup_qsa_sparse_paged_attention(
     num_cache_blocks = kv_cache.shape[0]
 
     warmed: list[tuple[int | str, ...]] = []
-    for block_n, warps, num_tiles, num_splits in sorted(profiles):
+
+    def warm_one(
+        kernel,
+        block_n,
+        warps,
+        num_tiles,
+        num_splits,
+        kernel_block_m,
+        kernel_heads,
+        merge_warps,
+        extra,
+    ):
         if num_splits == 1:
             partial_output_ptr = output_ptr
             partial_lse_ptr = output_ptr
@@ -1036,7 +2437,7 @@ def warmup_qsa_sparse_paged_attention(
                 torch.float32, shape=(num_splits, num_rows, num_query_heads)
             )
         use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
-        _qsa_sparse_paged_gqa_splitk_kernel.warmup(
+        kernel.warmup(
             q_ptr,
             k_cache_ptr,
             v_cache_ptr,
@@ -1078,17 +2479,18 @@ def warmup_qsa_sparse_paged_attention(
             NUM_QUERY_HEADS=num_query_heads,
             NUM_SPLITS=num_splits,
             NUM_TILES=num_tiles,
-            BLOCK_M=block_m,
+            BLOCK_M=kernel_block_m,
             BLOCK_N=block_n,
             PHYSICAL_BLOCK_STRIDE=key_cache.stride(0) // key_cache.stride(1)
             if physical_indices
             else 0,
             IS_NVFP4=is_nvfp4,
-            NVFP4_SPLIT_DIMS=is_nvfp4 and block_m <= 4,
+            NVFP4_SPLIT_DIMS=is_nvfp4 and kernel_block_m <= 4,
             num_warps=warps,
             num_stages=2,
             launch_pdl=use_pdl,
-            grid=(num_rows, num_kv_heads, num_splits),
+            grid=(num_rows, kernel_heads, num_splits),
+            **extra,
         )
         if num_splits > 1:
             _qsa_merge_splitk_kernel.warmup(
@@ -1105,12 +2507,46 @@ def warmup_qsa_sparse_paged_attention(
                 NUM_QUERY_HEADS=num_query_heads,
                 NUM_SPLITS=num_splits,
                 BLOCK_SPLITS=triton.next_power_of_2(num_splits),
-                num_warps=2,
+                num_warps=merge_warps,
                 num_stages=1,
                 launch_pdl=use_pdl,
                 grid=(num_rows, num_query_heads),
             )
+
+    for (block_n, warps, num_tiles, num_splits), grf in sorted(profiles):
+        warm_one(
+            _qsa_sparse_paged_gqa_splitk_kernel,
+            block_n,
+            warps,
+            num_tiles,
+            num_splits,
+            block_m,
+            num_kv_heads,
+            8 if num_splits >= 64 else 2,
+            dict(grf),
+        )
         warmed.append((block_n, num_splits, warps))
+    if lane_profiles:
+        lane_kernel = (
+            _qsa_sparse_paged_gqa_splitk_lane_nvfp4_kernel
+            if is_nvfp4
+            else _qsa_sparse_paged_gqa_splitk_lane_fp8_kernel
+            if cache_dtype == torch.float8_e4m3fn
+            else _qsa_sparse_paged_gqa_splitk_lane_kernel
+        )
+        for block_n, hd_split, num_splits, warps in sorted(lane_profiles):
+            warm_one(
+                lane_kernel,
+                block_n,
+                warps,
+                triton.cdiv(selection_width, block_n),
+                num_splits,
+                8,
+                num_kv_heads * hd_split,
+                _merge_num_warps(num_splits),
+                dict(HD_SPLIT=hd_split, grf_mode="256"),
+            )
+            warmed.append(("lane", block_n, num_splits, hd_split))
     return tuple(warmed)
 
 
@@ -1148,7 +2584,9 @@ def qsa_store_cache_rows(
         PAGE_SIZE=cache.shape[1],
         WIDTH=cache.shape[3],
         BLOCK_D=triton.next_power_of_2(cache.shape[3]),
-        num_warps=4,
+        # 1 row per program, <= 256 elements: 1 warp is 2x faster than 4 (Arc Pro B60,
+        # bit-identical)
+        num_warps=1,
     )
 
 

@@ -14,6 +14,36 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 
 _DECODE_BLOCK_N = 64
+# XPU (Arc Pro B60): when decode_query_len * heads < 16 the scoring tl.dot has N < 16,
+# Triton falls back to an fp32 FMA dot
+# with SLM-staged operands (up to 5x slower than the memory floor).
+# `_qsa_mqa_paged_decode_fma_kernel` avoids tl.dot.
+# With N >= 16 the DPAS dot is used and only the launch config changes (BLOCK_N 32, 4
+# warps).
+_DECODE_FMA_BLOCK_N = 16
+_DECODE_DOT_BLOCK_N = 32
+_DECODE_DOT_WARPS = 4
+
+
+def _decode_use_fma(page_size: int, decode_query_len: int, num_heads: int) -> bool:
+    """True when the dot-free kernel applies: tiles never straddle a page and the dot's
+    N would be < 16."""
+    n = triton.next_power_of_2(decode_query_len) * triton.next_power_of_2(num_heads)
+    return page_size % _DECODE_FMA_BLOCK_N == 0 and n < 16
+
+
+def _decode_launch(
+    page_size: int, decode_query_len: int, num_heads: int, is_fp8: bool
+) -> tuple[bool, int, int]:
+    """(use_fma, BLOCK_N, num_warps). Dot-free kernel: 1 warp, except bf16 with 2 query
+    tokens (2 warps measured faster)."""
+    if _decode_use_fma(page_size, decode_query_len, num_heads):
+        return (
+            True,
+            _DECODE_FMA_BLOCK_N,
+            2 if (decode_query_len == 2 and not is_fp8) else 1,
+        )
+    return False, _DECODE_DOT_BLOCK_N, _DECODE_DOT_WARPS
 
 
 @triton.jit
@@ -111,6 +141,92 @@ def _qsa_mqa_paged_uniform_kernel(
             & (columns[:, None] < NUM_COLUMNS)
             & (columns[:, None] < visible[None, :]),
         )
+
+
+@triton.jit
+def _qsa_mqa_paged_decode_fma_kernel(
+    q_ptr,
+    k_cache_ptr,
+    page_table_ptr,
+    visible_blocks_ptr,
+    logits_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_cache_block,
+    stride_cache_token,
+    stride_table_req,
+    stride_logits_row,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    DECODE_QUERY_LEN: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    TILES_PER_PROG: tl.constexpr,
+    STAGES: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
+    PERSIST: tl.constexpr = 0,
+):
+    """Decode logits without tl.dot (the dot has N = decode_query_len * heads = 4..16 <
+    16, so Triton falls back to an
+    fp32 FMA dot with SLM-staged operands). Per (query, head): multiply + reduce over
+    head_dim in fp32 registers.
+    A tile never straddles a page (PAGE_SIZE % BLOCK_N == 0), so the page-table lookup
+    is a scalar.
+    PDL is not used on XPU, so launch_pdl is accepted but ignored."""
+    tl.static_assert(PAGE_SIZE % BLOCK_N == 0)
+    NUM_COLUMNS: tl.constexpr = PAGE_TABLE_WIDTH * PAGE_SIZE
+    BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(HEAD_DIM))
+    request = tl.program_id(0)
+    max_visible = tl.load(visible_blocks_ptr + request * DECODE_QUERY_LEN)
+    for qi in tl.static_range(1, DECODE_QUERY_LEN):
+        max_visible = tl.maximum(
+            max_visible, tl.load(visible_blocks_ptr + request * DECODE_QUERY_LEN + qi)
+        )
+    n_tiles = tl.minimum(tl.cdiv(max_visible, BLOCK_N), NUM_COLUMNS // BLOCK_N)
+    if PERSIST > 0:
+        tile_start = tl.program_id(1)
+        tile_step = PERSIST
+        tile_end = n_tiles
+    else:
+        tile_start = tl.program_id(1) * TILES_PER_PROG
+        tile_step = 1
+        tile_end = tl.minimum(tile_start + TILES_PER_PROG, n_tiles)
+    if tile_start >= n_tiles:
+        return
+    dims = tl.arange(0, BLOCK_D)
+    rows_n = tl.arange(0, BLOCK_N)
+    for tile in tl.range(tile_start, tile_end, tile_step, num_stages=STAGES):
+        col0 = tile * BLOCK_N
+        page = col0 // PAGE_SIZE
+        off0 = col0 % PAGE_SIZE
+        phys = tl.load(page_table_ptr + request * stride_table_req + page).to(tl.int64)
+        columns = col0 + rows_n
+        keys = tl.load(
+            k_cache_ptr
+            + phys * stride_cache_block
+            + (off0 + rows_n)[:, None] * stride_cache_token
+            + dims[None, :],
+            mask=(columns < max_visible)[:, None] & (dims[None, :] < HEAD_DIM),
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        for qi in tl.static_range(DECODE_QUERY_LEN):
+            row = request * DECODE_QUERY_LEN + qi
+            vis = tl.load(visible_blocks_ptr + row)
+            score = tl.zeros((BLOCK_N,), dtype=tl.float32)
+            for h in tl.static_range(NUM_HEADS):
+                qv = tl.load(
+                    q_ptr + row * stride_q_row + h * stride_q_head + dims,
+                    mask=dims < HEAD_DIM,
+                    other=0.0,
+                ).to(tl.float32)
+                score += tl.maximum(tl.sum(keys * qv[None, :], axis=1), 0.0)
+            tl.store(
+                logits_ptr + row * stride_logits_row + columns,
+                score,
+                mask=(columns < NUM_COLUMNS) & (columns < vis),
+            )
 
 
 @triton.jit(
@@ -365,7 +481,15 @@ def warmup_qsa_mqa_paged_decode(
         )
         tiles_per_program = _decode_tiles_per_program(num_requests, columns)
         use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
-        _qsa_mqa_paged_uniform_kernel.warmup(
+        use_fma, block_n, num_warps = _decode_launch(
+            page_size, decode_query_len, num_heads, k_cache.dtype == torch.float8_e4m3fn
+        )
+        kernel = (
+            _qsa_mqa_paged_decode_fma_kernel
+            if use_fma
+            else _qsa_mqa_paged_uniform_kernel
+        )
+        kernel.warmup(
             q_ptr,
             k_cache_ptr,
             page_table_ptr,
@@ -382,15 +506,14 @@ def warmup_qsa_mqa_paged_decode(
             NUM_HEADS=num_heads,
             HEAD_DIM=head_dim,
             DECODE_QUERY_LEN=decode_query_len,
-            BLOCK_N=_DECODE_BLOCK_N,
+            BLOCK_N=block_n,
             TILES_PER_PROG=tiles_per_program,
             STAGES=2,
             launch_pdl=use_pdl,
-            # tuned on GB300
-            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+            num_warps=num_warps,
             grid=(
                 num_requests,
-                triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+                triton.cdiv(columns, block_n * tiles_per_program),
             ),
         )
     return profiles
@@ -420,13 +543,20 @@ def _prefill_logits(
         num_queries, logits_width
     )
 
-    # tuned on GB300
+    # Arc Pro B60 (the GB300 bf16 config spills 531 slots / 80 KB SLM: 1.3-1.5 ms vs
+    # ~0.13 ms for a 2048-row chunk)
     if k_cache.dtype == torch.float8_e4m3fn:
-        TILE_R, STAGES, num_warps = 32, 2, 8
+        TILE_R, STAGES, num_warps, K_TILES = (
+            32,
+            2,
+            8,
+            16,
+        )  # unchanged: the GB300 config does not spill for fp8
     else:
-        TILE_R, STAGES, num_warps = 64, 2, 4
+        # spill-free on both Triton 3.9.0 and 3.9.1n (per-version optima differ: 3.9.0
+        # (32,4,8), 3.9.1n (16,2,8))
+        TILE_R, STAGES, num_warps, K_TILES = 32, 2, 16, 2
     BLOCK_N = 64
-    K_TILES = 16
     grid = (
         page_table.shape[0],
         triton.cdiv(min(num_queries, max_query_len), TILE_R),
@@ -527,13 +657,22 @@ def qsa_select_paged_decode(
 
     columns = page_table.shape[1] * k_cache.shape[1]
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
+    use_fma, block_n, num_warps = _decode_launch(
+        k_cache.shape[1],
+        decode_query_len,
+        q.shape[1],
+        k_cache.dtype == torch.float8_e4m3fn,
+    )
     tiles_per_program = _decode_tiles_per_program(num_requests, columns)
     use_pdl = _use_decode_pdl(num_requests, columns, tiles_per_program)
+    kernel = (
+        _qsa_mqa_paged_decode_fma_kernel if use_fma else _qsa_mqa_paged_uniform_kernel
+    )
     grid = (
         num_requests,
-        triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+        triton.cdiv(columns, block_n * tiles_per_program),
     )
-    _qsa_mqa_paged_uniform_kernel[grid](
+    kernel[grid](
         q,
         k_cache,
         page_table,
@@ -548,12 +687,11 @@ def qsa_select_paged_decode(
         NUM_HEADS=q.shape[1],
         HEAD_DIM=q.shape[2],
         DECODE_QUERY_LEN=decode_query_len,
-        BLOCK_N=_DECODE_BLOCK_N,
+        BLOCK_N=block_n,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
         launch_pdl=use_pdl,
-        # tuned on GB300
-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+        num_warps=num_warps,
     )
     _topk(logits, visible_blocks, block_indices)
 
