@@ -34,14 +34,12 @@ def _e2m1_to_f32(code):
 
     Magnitudes {0, .5, 1, 1.5, 2, 3, 4, 6}.
     """
-    exponent = (code >> 1) & 3
-    mantissa = code & 1
-    bits = tl.where(
-        exponent == 0,
-        mantissa * (126 << 23),
-        ((exponent + 126) << 23) | (mantissa << 22),
-    )
-    return (bits | ((code & 8) << 28)).to(tl.float32, bitcast=True)
+    # The 3 magnitude bits (exponent, mantissa) go straight into the fp32
+    # exponent/mantissa field; the subnormal
+    # code 1 (0.5) falls out of the fp32 subnormal range after the final multiply by
+    # 2^126.
+    bits = ((code & 7) << 22) | ((code & 8) << 28)
+    return bits.to(tl.float32, bitcast=True) * 8.507059173023462e37
 
 
 @triton.jit
